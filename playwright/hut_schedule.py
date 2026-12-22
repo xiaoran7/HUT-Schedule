@@ -82,6 +82,7 @@ import re
 import sys
 import os
 import json
+import tempfile
 import time
 import argparse
 import math
@@ -148,17 +149,44 @@ _CN_NUM = {"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九"
 def save_cookies(cookies: dict):
     """把 cookie 字典 + 时间戳写到本地缓存文件。"""
     data = {"ts": time.time(), "cookies": cookies}
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(SESSION_FILE, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    session_path = os.fspath(SESSION_FILE)
+    if os.path.islink(session_path):
+        raise OSError(f"拒绝写入符号链接: {session_path}")
+
+    parent_dir = os.path.dirname(session_path) or "."
+    base_name = os.path.basename(session_path)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{base_name}.",
+        suffix=".tmp",
+        dir=parent_dir,
+    )
+    fd_closed = False
+    try:
         if os.name == "posix":
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            else:
-                os.chmod(SESSION_FILE, 0o600)
-        json.dump(data, f)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                else:
+                    os.chmod(tmp_path, 0o600)
+            except OSError as e:
+                print(f"[!] 警告：无法将 {session_path} 权限收紧为 0600: {e}")
+
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd_closed = True
+            json.dump(data, f)
+
+        os.replace(tmp_path, session_path)
+    except Exception:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def load_cookies() -> dict | None:
