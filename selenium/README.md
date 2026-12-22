@@ -21,7 +21,7 @@
 
 ### 2.1 极速双模登录 (Requests + Selenium)
 为了在效率与成功率之间取得平衡，爬虫实现了两阶段登录模式：
-1. **Cookie 缓存复用**：登录成功后的 Cookie 会被加密/持久化存入用户目录下的 `~/.hut_session.json`。后续运行会优先校验缓存，若未过期（TTL 4小时）则直接复用，**跳过所有登录步骤（耗时约 0.5s）**。
+1. **Cookie 缓存复用**：登录成功后的 Cookie 会以原子方式持久化存入用户目录下的 `~/.hut_session.json`（POSIX 下权限为 `0600`）。后续运行会优先校验缓存并复用单次 `WafSession`，若未过期（TTL 4小时）则直接复用，**跳过所有登录步骤（耗时约 0.5s）**。
 2. **Requests 直连登录 (P0 推荐)**：如果缓存失效，爬虫首先通过 Requests 获取教务系统的 RSA 公钥，在内存中完成密码加密并模拟登录。**无需打开浏览器，全程无感同步（耗时约 2s）**。
 3. **Selenium 兜底登录**：若直连登录失败（如需图形验证码或滑块），则自动唤起 Chrome 浏览器让用户进行登录，成功后截获 Cookie 并更新缓存。
 
@@ -71,9 +71,5 @@ python hut_schedule.py --user "您的学号" --pwd "您的密码" --relogin --mo
 | `--out` | 空 | - | 结果输出的 JSON 路径 |
 | `--relogin`| `False` | 命令行加此参数即可 | 是否强制启动登录（不使用缓存） |
 | `--headless`| `False` | 命令行加此参数即可 | 兜底启动 Selenium 时是否采用无头模式 |
-
----
-
-## 5. 数据输出规范
-
-详见项目根目录文档下的 [对接开发指南](../docs/crawler_integration_guide.md) 以获取完整的 JSON 数据结构规范。
+| `--dump-menu`| `False` | 命令行加此参数即可 | 调试选项：抓取导航菜单链接并导出到 `scratch/menu_links.txt` |
+| `--debug`| `False` | 命令行加此参数即可 | 调试选项：保存分页接口第一页原始响应到 `scratch/` 供调试 |
