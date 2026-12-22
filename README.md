@@ -130,5 +130,6 @@ python playwright/hut_schedule.py --user "123456" --pwd "mypwd" --relogin
 | `--out` | 空 | - | 结果输出的 JSON 路径，留空则仅控制台打印 |
 | `--relogin` | `False` | 命令行直接添加即可 | 是否忽略本地 Cookie 缓存强制执行重新登录 |
 | `--headless` | `False` | 命令行直接添加即可 | 调起浏览器兜底登录时是否使用无头模式 (Headless) |
+| `--dump-menu` | `False` | 命令行直接添加即可 | 调试选项：抓取导航菜单链接并导出到 `scratch/menu_links.txt` |
 
 ---

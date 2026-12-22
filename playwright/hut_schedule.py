@@ -166,18 +166,23 @@ def load_cookies() -> dict | None:
     return None
 
 
-def validate_cookies(cookies: dict) -> bool:
-    """用轻量请求验证 Cookie 是否仍有效（返回主页不是登录页则有效）。"""
+def validate_cookies(cookies: dict, session=None) -> tuple[bool, str | None]:
+    """用轻量请求验证 Cookie 是否仍有效（返回主页不是登录页则有效），并返回主页 HTML。"""
+    owns_session = session is None
+    sess = session or _make_session(cookies)
     try:
-        sess = _make_session(cookies)
         r = sess.get(MAIN_PAGE, timeout=8, allow_redirects=True)
         r.encoding = r.apparent_encoding or "utf-8"
         # 避免将返回的登录页面误判为有效主页
         if "欢迎登录" in r.text or "请先登录" in r.text or "RANDOMCODE" in r.text:
-            return False
-        return "xsMainV" in r.url and ("第" in r.text or "退出" in r.text or "xsMain" in r.text or "首页" in r.text)
+            return False, None
+        is_valid = "xsMainV" in r.url and ("第" in r.text or "退出" in r.text or "xsMain" in r.text or "首页" in r.text)
+        return (True, r.text) if is_valid else (False, None)
     except Exception:
-        return False
+        return False, None
+    finally:
+        if owns_session:
+            sess.close()
 
 
 # ============================================================================
@@ -324,97 +329,103 @@ def login_and_get_cookies(username, password, headless=False, wait_login=60):
 # 三、会话管理与直连登录
 # ============================================================================
 
-def login_by_requests(username, password) -> dict:
-    """尝试通过 requests 直接登录 (CAS + SSO)，成功则返回 Cookie 字典。"""
+def login_by_requests(username, password) -> tuple[dict, str]:
+    """尝试通过 requests 直接登录 (CAS + SSO)，成功则返回 (Cookie 字典, 主页 HTML)。"""
     import base64
     from Crypto.PublicKey import RSA
     from Crypto.Cipher import PKCS1_v1_5
     
     s = requests.Session()
-    s.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    })
-    
-    # 1. 请求 CAS 登录页，建立 Session，获取 execution token
-    url = "https://mycas.hut.edu.cn/cas/login?service=http%3A%2F%2Fjwxt.hut.edu.cn%2Fjsxsd%2Fsso.jsp"
-    r1 = s.get(url, timeout=15)
-    r1.raise_for_status()
-    
-    soup1 = BeautifulSoup(r1.text, "html.parser")
-    exec_el = soup1.find("input", {"name": "execution"})
-    if not exec_el:
-        raise ValueError("未能解析到 CAS 登录 execution 参数")
-    execution = exec_el.get("value")
-    
-    # 2. 获取 RSA 加密公钥
-    r_pk = s.get("https://mycas.hut.edu.cn/cas/jwt/publicKey", timeout=10)
-    r_pk.raise_for_status()
-    pk_pem = r_pk.text
-    
-    # 3. 对密码进行 RSA 加密
-    key = RSA.importKey(pk_pem)
-    cipher = PKCS1_v1_5.new(key)
-    encrypted_bytes = cipher.encrypt(password.encode("utf-8"))
-    enc_pwd = "__RSA__" + base64.b64encode(encrypted_bytes).decode("utf-8")
-    
-    # 4. POST 登录请求
-    data = {
-        "username": username,
-        "password": enc_pwd,
-        "mfaState": "",
-        "failN": "0",
-        "execution": execution,
-        "_eventId": "submit",
-        "geolocation": "",
-        "fpVisitorId": "",
-        "submit": "Login1"
-    }
-    
-    headers = {
-        "Referer": url,
-        "Origin": "https://mycas.hut.edu.cn"
-    }
-    r2 = s.post(url, data=data, headers=headers, timeout=20)
-    r2.raise_for_status()
-    
-    # 5. 验证是否成功登录教务系统 (通过轻量请求验证)
-    r_main = s.get(MAIN_PAGE, timeout=15)
-    r_main.encoding = r_main.apparent_encoding or "utf-8"
-    
-    if "欢迎登录" in r_main.text or "请先登录" in r_main.text or "RANDOMCODE" in r_main.text:
-        raise RuntimeError("密码错误或登录失败（返回了登录页面）")
+    try:
+        s.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        })
         
-    if "xsMainV" in r_main.url or "第" in r_main.text or "xsMain" in r_main.text or "首页" in r_main.text:
-        cookies_dict = s.cookies.get_dict()
-        if cookies_dict:
-            return cookies_dict
+        # 1. 请求 CAS 登录页，建立 Session，获取 execution token
+        url = "https://mycas.hut.edu.cn/cas/login?service=http%3A%2F%2Fjwxt.hut.edu.cn%2Fjsxsd%2Fsso.jsp"
+        r1 = s.get(url, timeout=15)
+        r1.raise_for_status()
+        
+        soup1 = BeautifulSoup(r1.text, "html.parser")
+        exec_el = soup1.find("input", {"name": "execution"})
+        if not exec_el:
+            raise ValueError("未能解析到 CAS 登录 execution 参数")
+        execution = exec_el.get("value")
+        
+        # 2. 获取 RSA 加密公钥
+        r_pk = s.get("https://mycas.hut.edu.cn/cas/jwt/publicKey", timeout=10)
+        r_pk.raise_for_status()
+        pk_pem = r_pk.text
+        
+        # 3. 对密码进行 RSA 加密
+        key = RSA.importKey(pk_pem)
+        cipher = PKCS1_v1_5.new(key)
+        encrypted_bytes = cipher.encrypt(password.encode("utf-8"))
+        enc_pwd = "__RSA__" + base64.b64encode(encrypted_bytes).decode("utf-8")
+        
+        # 4. POST 登录请求
+        data = {
+            "username": username,
+            "password": enc_pwd,
+            "mfaState": "",
+            "failN": "0",
+            "execution": execution,
+            "_eventId": "submit",
+            "geolocation": "",
+            "fpVisitorId": "",
+            "submit": "Login1"
+        }
+        
+        headers = {
+            "Referer": url,
+            "Origin": "https://mycas.hut.edu.cn"
+        }
+        r2 = s.post(url, data=data, headers=headers, timeout=20)
+        r2.raise_for_status()
+        
+        # 5. 验证是否成功登录教务系统 (通过轻量请求验证)
+        r_main = s.get(MAIN_PAGE, timeout=15)
+        r_main.encoding = r_main.apparent_encoding or "utf-8"
+        
+        if "欢迎登录" in r_main.text or "请先登录" in r_main.text or "RANDOMCODE" in r_main.text:
+            raise RuntimeError("密码错误或登录失败（返回了登录页面）")
             
-    raise RuntimeError("密码错误或登录失败（未包含教务系统主页特征）")
+        if "xsMainV" in r_main.url or "第" in r_main.text or "xsMain" in r_main.text or "首页" in r_main.text:
+            cookies_dict = s.cookies.get_dict()
+            if cookies_dict:
+                return cookies_dict, r_main.text
+                
+        raise RuntimeError("密码错误或登录失败（未包含教务系统主页特征）")
+    finally:
+        s.close()
 
 
 def get_valid_cookies(username, password, headless=False, relogin=False):
-    """返回有效 Cookie 字典；优先读缓存，失效则重新登录。"""
+    """返回 (有效 Cookie 字典, 主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
     if not relogin:
         cached = load_cookies()
         if cached:
             print("[*] 发现缓存 Cookie，验证有效性 ...")
-            if validate_cookies(cached):
+            sess = _make_session(cached)
+            is_valid, main_html = validate_cookies(cached, session=sess)
+            if is_valid:
                 print("[+] 缓存 Cookie 有效，跳过登录。")
-                return cached
-            else:
-                print("[!] 缓存 Cookie 已失效，重新登录。")
+                return cached, main_html, sess
+            sess.close()
+            print("[!] 缓存 Cookie 已失效，重新登录。")
 
     # 优先使用 requests 登录
     try:
         print("[*] 尝试通过 requests 直接登录教务系统 ...")
-        cookies = login_by_requests(username, password)
+        cookies, main_html = login_by_requests(username, password)
         print("[+] requests 登录成功！")
         save_cookies(cookies)
-        return cookies
+        return cookies, main_html, _make_session(cookies)
     except Exception as e:
         print(f"[!] requests 登录失败: {e}。将使用 Playwright 兜底登录 ...")
 
-    return login_and_get_cookies(username, password, headless=headless)
+    cookies = login_and_get_cookies(username, password, headless=headless)
+    return cookies, None, _make_session(cookies)
 
 
 
@@ -449,7 +460,7 @@ def _make_session(cookies: dict) -> requests.Session:
 # 四、开学日期推算
 # ============================================================================
 
-def fetch_semester_info(cookies: dict, term: str) -> dict:
+def fetch_semester_info(cookies: dict, term: str, main_page_html: str | None = None, session=None) -> dict:
     """
     推算开学日期（第1周周一）。
 
@@ -459,26 +470,34 @@ def fetch_semester_info(cookies: dict, term: str) -> dict:
       3. 开学日期 = 本周周一 - (当前周次-1)*7天
     同时返回总周次范围（qszc~jszc）。
     """
-    sess = _make_session(cookies)
-
-    # 拿当前周次（主页正文含"第N周"）
-    r = sess.get(MAIN_PAGE, timeout=10)
-    r.encoding = r.apparent_encoding or "utf-8"
-    m = re.search(r"第([一二三四五六七八九十]+|\d+)周", r.text)
-    current_week = None
-    if m:
-        raw = m.group(1)
-        current_week = _CN_NUM.get(raw) or (int(raw) if raw.isdigit() else None)
-
-    # 拿起止周
-    r2 = sess.get(WEEK_API, params={"xnxq01id": term}, timeout=8)
-    r2.encoding = "utf-8"
+    owns_session = session is None
+    sess = session or _make_session(cookies)
     try:
-        wdata = r2.json()
-        start_wk = wdata[0].get("qszc", 1) if wdata else 1
-        end_wk   = wdata[0].get("jszc", 18) if wdata else 18
-    except Exception:
-        start_wk, end_wk = 1, 18
+        # 拿当前周次（主页正文含"第N周"）
+        if not main_page_html:
+            r = sess.get(MAIN_PAGE, timeout=10)
+            r.encoding = r.apparent_encoding or "utf-8"
+            html_text = r.text
+        else:
+            html_text = main_page_html
+        m = re.search(r"第([一二三四五六七八九十]+|\d+)周", html_text)
+        current_week = None
+        if m:
+            raw = m.group(1)
+            current_week = _CN_NUM.get(raw) or (int(raw) if raw.isdigit() else None)
+
+        # 拿起止周
+        r2 = sess.get(WEEK_API, params={"xnxq01id": term}, timeout=8)
+        r2.encoding = "utf-8"
+        try:
+            wdata = r2.json()
+            start_wk = wdata[0].get("qszc", 1) if wdata else 1
+            end_wk   = wdata[0].get("jszc", 18) if wdata else 18
+        except Exception:
+            start_wk, end_wk = 1, 18
+    finally:
+        if owns_session:
+            sess.close()
 
     # 推算开学日期
     semester_start = None
@@ -506,16 +525,21 @@ def fetch_semester_info(cookies: dict, term: str) -> dict:
 # 五、课表抓取与解析
 # ============================================================================
 
-def fetch_schedule_html(cookies, term=TERM, week=WEEK, kbjcmsid=KBJCMSID):
-    sess = _make_session(cookies)
-    params = {"viweType": "0", "xnxq01id": term, "zc": week}
-    if kbjcmsid:
-        params["kbjcmsid"] = kbjcmsid
-    resp = sess.get(KB_API, params=params, timeout=20)
-    resp.encoding = resp.apparent_encoding or "utf-8"
-    if "courselists" not in resp.text and "qz-weeklyTable" not in resp.text:
-        raise RuntimeError("未获取到课表数据，可能会话已失效。返回片段：\n" + resp.text[:300])
-    return resp.text
+def fetch_schedule_html(cookies, term=TERM, week=WEEK, kbjcmsid=KBJCMSID, session=None):
+    owns_session = session is None
+    sess = session or _make_session(cookies)
+    try:
+        params = {"viweType": "0", "xnxq01id": term, "zc": week}
+        if kbjcmsid:
+            params["kbjcmsid"] = kbjcmsid
+        resp = sess.get(KB_API, params=params, timeout=20)
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        if "courselists" not in resp.text and "qz-weeklyTable" not in resp.text:
+            raise RuntimeError("未获取到课表数据，可能会话已失效。返回片段：\n" + resp.text[:300])
+        return resp.text
+    finally:
+        if owns_session:
+            sess.close()
 
 
 _LABELS = ["老师", "时间", "地点", "课程编号", "班级", "总人数", "考核方式", "总学时", "分组名", "网课群号"]
@@ -658,16 +682,19 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") ->
     return all_items
 
 
-def fetch_server_terms(cookies: dict) -> tuple:
+def fetch_server_terms(cookies: dict, session=None, return_html: bool = False) -> tuple:
     """
     访问课表页面，从下拉框中解析当前活动学期和所有可选学期。
-    返回: (当前学期, [所有学期列表])
+    返回: (当前学期, [所有学期列表])；当 return_html=True 时返回 (当前学期, [所有学期列表], 页面HTML)。
     """
-    sess = _make_session(cookies)
+    owns_session = session is None
+    sess = session or _make_session(cookies)
+    kb_html = None
     try:
         r = sess.get(KB_API, params={"viweType": "0"}, timeout=20)
         r.encoding = r.apparent_encoding or "utf-8"
-        soup = BeautifulSoup(r.text, "html.parser")
+        kb_html = r.text
+        soup = BeautifulSoup(kb_html, "html.parser")
         select_el = soup.find("select", id="xnxq01id")
         if select_el:
             options = select_el.find_all("option")
@@ -684,9 +711,12 @@ def fetch_server_terms(cookies: dict) -> tuple:
                 current_term = all_terms[0]
             
             if current_term:
-                return current_term, all_terms
+                return (current_term, all_terms, kb_html) if return_html else (current_term, all_terms)
     except Exception as e:
         print(f"[!] 从教务系统解析学期列表失败: {e}")
+    finally:
+        if owns_session:
+            sess.close()
     
     # 兜底计算
     today = datetime.now()
@@ -699,137 +729,146 @@ def fetch_server_terms(cookies: dict) -> tuple:
         acad_year_start = year - 1
         semester_num = 2
     fallback_term = f"{acad_year_start}-{acad_year_start + 1}-{semester_num}"
-    return fallback_term, [fallback_term]
+    return (fallback_term, [fallback_term], kb_html) if return_html else (fallback_term, [fallback_term])
 
 
 # ============================================================================
 # 六、考试安排抓取与解析
 # ============================================================================
 
-def fetch_exams(cookies: dict, term: str) -> list:
+def fetch_exams(cookies: dict, term: str, session=None) -> list:
     """
     接口: GET /jsxsd/xsks/xsksap_list
     """
-    sess = _make_session(cookies)
-    
-    # 1. 访问查询页面以建立会话参数上下文
-    print("[*] 正在请求考试安排表单上下文...")
-    query_frm_url = JWXT_BASE + "/xsks/xsksap_query"
+    owns_session = session is None
+    sess = session or _make_session(cookies)
     try:
-        sess.get(query_frm_url, timeout=15)
-    except Exception as e:
-        print(f"[!] 获取考试表单上下文失败: {e}")
+        # 1. 访问查询页面以建立会话参数上下文
+        print("[*] 正在请求考试安排表单上下文...")
+        query_frm_url = JWXT_BASE + "/xsks/xsksap_query"
+        try:
+            sess.get(query_frm_url, timeout=15)
+        except Exception as e:
+            print(f"[!] 获取考试表单上下文失败: {e}")
 
-    url = JWXT_BASE + "/xsks/xsksap_list"
-    payload = {
-        "xnxqid": term,
-        "xqlb": ""
-    }
-    
-    print(f"[*] 正在请求考试安排 JSON 接口 (通过分页 helper): {url} 参数: {payload}")
-    exams = []
-    try:
-        raw_data = _fetch_all_pages(sess, url, payload, method="GET")
-        
-        # 将 JSON 键映射为前端显示所需的标准中文表头名
-        field_map = {
-            "xqmc": "校区",
-            "ksxq": "考试校区",
-            "kssj": "考试时间",
-            "js_mc": "考场",
-            "kch": "课程编号",
-            "kskcmc": "课程名称",
-            "jsxm": "授课教师",
-            "zwh": "座位号",
-            "zkzh": "准考证号",
-            "ksccmc": "考试场次",
-            "bzywmc": "备注"
+        url = JWXT_BASE + "/xsks/xsksap_list"
+        payload = {
+            "xnxqid": term,
+            "xqlb": ""
         }
         
-        for item in raw_data:
-            row = {}
-            for json_key, ch_name in field_map.items():
-                val = item.get(json_key)
-                row[ch_name] = str(val).strip() if val is not None else ""
-            exams.append(row)
-        print(f"[+] 考试安排拉取成功，共获得 {len(exams)} 条考试安排记录。")
-    except Exception as e:
-        print(f"[!] 解析考试安排接口响应失败: {e}")
+        print(f"[*] 正在请求考试安排 JSON 接口 (通过分页 helper): {url} 参数: {payload}")
+        exams = []
+        try:
+            raw_data = _fetch_all_pages(sess, url, payload, method="GET")
             
-    return exams
+            # 将 JSON 键映射为前端显示所需的标准中文表头名
+            field_map = {
+                "xqmc": "校区",
+                "ksxq": "考试校区",
+                "kssj": "考试时间",
+                "js_mc": "考场",
+                "kch": "课程编号",
+                "kskcmc": "课程名称",
+                "jsxm": "授课教师",
+                "zwh": "座位号",
+                "zkzh": "准考证号",
+                "ksccmc": "考试场次",
+                "bzywmc": "备注"
+            }
+            
+            for item in raw_data:
+                row = {}
+                for json_key, ch_name in field_map.items():
+                    val = item.get(json_key)
+                    row[ch_name] = str(val).strip() if val is not None else ""
+                exams.append(row)
+            print(f"[+] 考试安排拉取成功，共获得 {len(exams)} 条考试安排记录。")
+        except Exception as e:
+            print(f"[!] 解析考试安排接口响应失败: {e}")
+                
+        return exams
+    finally:
+        if owns_session:
+            sess.close()
 
 
 # ============================================================================
 # 七、成绩查询抓取与解析
 # ============================================================================
 
-def fetch_grades(cookies: dict, term: str) -> list:
+def fetch_grades(cookies: dict, term: str, session=None) -> list:
     """
     接口: GET /jsxsd/kscj/cjcx_list
     """
-    sess = _make_session(cookies)
-    
-    # 1. 访问成绩查询页面，设定会话上下文，以便能拉取到成绩
-    print("[*] 正在请求课程成绩表单上下文...")
-    frm_url = JWXT_BASE + "/kscj/cjcx_frm"
+    owns_session = session is None
+    sess = session or _make_session(cookies)
     try:
-        sess.get(frm_url, timeout=15)
-    except Exception as e:
-        print(f"[!] 获取课程成绩表单上下文失败: {e}")
+        # 1. 访问成绩查询页面，设定会话上下文，以便能拉取到成绩
+        print("[*] 正在请求课程成绩表单上下文...")
+        frm_url = JWXT_BASE + "/kscj/cjcx_frm"
+        try:
+            sess.get(frm_url, timeout=15)
+        except Exception as e:
+            print(f"[!] 获取课程成绩表单上下文失败: {e}")
 
-    # 2. 调用 Layui table 所需 Jun 分页接口
-    url = JWXT_BASE + "/kscj/cjcx_list"
-    query_term = "" if term in ("auto", "") else term
-    payload = {
-        "kksj": query_term,
-        "kcxz": "",
-        "kcsx": "",
-        "kcmc": "",
-        "xsfs": "all",
-        "sfxsbcxq": "1"
-    }
-    
-    print(f"[*] 正在请求课程成绩 API 接口 (通过分页 helper): {url} 参数: {payload}")
-    grades = []
-    try:
-        raw_data = _fetch_all_pages(sess, url, payload, method="GET")
-        
-        # 将 JSON 键映射为前端显示所需的标准中文表头名
-        field_map = {
-            "xnxqid": "开课学期",
-            "kch": "课程编号",
-            "kc_mc": "课程名称",
-            "ksdw": "开课单位",
-            "zcjstr": "成绩",
-            "cjbs": "成绩标识",
-            "xf": "学分",
-            "zxs": "总学时",
-            "jd": "绩点",
-            "ksfs": "考核方式",
-            "ksxz": "考试性质",
-            "kcsx": "课程属性",
-            "kcxzmc": "课程性质",
-            "bcxq": "补重学期",
-            "txklb": "通选课类别"
+        # 2. 调用 Layui table 所需 Jun 分页接口
+        url = JWXT_BASE + "/kscj/cjcx_list"
+        query_term = "" if term in ("auto", "") else term
+        payload = {
+            "kksj": query_term,
+            "kcxz": "",
+            "kcsx": "",
+            "kcmc": "",
+            "xsfs": "all",
+            "sfxsbcxq": "1"
         }
         
-        for item in raw_data:
-            row = {}
-            for json_key, ch_name in field_map.items():
-                val = item.get(json_key)
-                row[ch_name] = str(val).strip() if val is not None else ""
-            grades.append(row)
-        print(f"[+] 成绩拉取成功，共获得 {len(grades)} 门课程成绩记录。")
-    except Exception as e:
-        print(f"[!] 解析成绩接口响应失败: {e}")
-        
-    return grades
+        print(f"[*] 正在请求课程成绩 API 接口 (通过分页 helper): {url} 参数: {payload}")
+        grades = []
+        try:
+            raw_data = _fetch_all_pages(sess, url, payload, method="GET")
+            
+            # 将 JSON 键映射为前端显示所需的标准中文表头名
+            field_map = {
+                "xnxqid": "开课学期",
+                "kch": "课程编号",
+                "kc_mc": "课程名称",
+                "ksdw": "开课单位",
+                "zcjstr": "成绩",
+                "cjbs": "成绩标识",
+                "xf": "学分",
+                "zxs": "总学时",
+                "jd": "绩点",
+                "ksfs": "考核方式",
+                "ksxz": "考试性质",
+                "kcsx": "课程属性",
+                "kcxzmc": "课程性质",
+                "bcxq": "补重学期",
+                "txklb": "通选课类别"
+            }
+            
+            for item in raw_data:
+                row = {}
+                for json_key, ch_name in field_map.items():
+                    val = item.get(json_key)
+                    row[ch_name] = str(val).strip() if val is not None else ""
+                grades.append(row)
+            print(f"[+] 成绩拉取成功，共获得 {len(grades)} 门课程成绩记录。")
+        except Exception as e:
+            print(f"[!] 解析成绩接口响应失败: {e}")
+            
+        return grades
+    finally:
+        if owns_session:
+            sess.close()
 
 
-def dump_menu_links(cookies: dict):
+def dump_menu_links(cookies: dict, session=None):
     """抓取教务系统的左侧导航菜单，提取所有链接并写入 scratch/menu_links.txt。"""
+    owns_session = session is None
+    sess = session or _make_session(cookies)
     try:
-        sess = _make_session(cookies)
         # 尝试抓取左侧菜单页
         left_url = JWXT_BASE + "/framework/xsMain_left.htmlx"
         r = sess.get(left_url, timeout=10)
@@ -861,6 +900,9 @@ def dump_menu_links(cookies: dict):
         print("[+] 已成功导出导航菜单链接至 scratch/menu_links.txt")
     except Exception as e:
         print(f"[!] 导出导航菜单失败: {e}")
+    finally:
+        if owns_session:
+            sess.close()
 
 
 # ============================================================================
@@ -876,84 +918,101 @@ def main():
     ap.add_argument("--kbjcmsid",default=KBJCMSID, help="节次时间模式 id，留空走默认")
     ap.add_argument("--headless",action="store_true", help="无头模式")
     ap.add_argument("--relogin", action="store_true", help="强制重新登录，忽略缓存 Cookie")
+    ap.add_argument("--dump-menu", action="store_true", help="导出教务导航菜单链接至 scratch/menu_links.txt")
     ap.add_argument("--mode",    default="all",
                     choices=["schedule", "exam", "grade", "info", "all"],
                     help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all")
     ap.add_argument("--out",     default="", help="结果输出 JSON 文件；留空只打印不存盘")
     args = ap.parse_args()
 
-    # ---- 获取有效 Cookie ----
-    cookies = get_valid_cookies(args.user, args.pwd,
-                                headless=args.headless, relogin=args.relogin)
+    # ---- 获取有效 Cookie 与共享会话 ----
+    cookies, main_page_html, sess = get_valid_cookies(
+        args.user, args.pwd, headless=args.headless, relogin=args.relogin
+    )
+    try:
+        # 仅在 --term 留空或为 auto 时从教务系统解析当前学期
+        target_term = args.term
+        cached_schedule_html = None
+        if not target_term or target_term == "auto":
+            server_current_term, server_all_terms, cached_schedule_html = fetch_server_terms(
+                cookies, session=sess, return_html=True
+            )
+            print(f"[+] 教务系统当前学期: {server_current_term}, 可选学期: {server_all_terms}")
+            target_term = server_current_term
 
-    # 自动从教务系统服务器获取最新的真实学期和所有学期
-    server_current_term, server_all_terms = fetch_server_terms(cookies)
-    print(f"[+] 教务系统当前学期: {server_current_term}, 可选学期: {server_all_terms}")
-    
-    # 如果命令行参数没有指定 --term，或者指定的 --term 为 auto，使用教务系统的当前学期
-    target_term = args.term
-    if not target_term or target_term == "auto":
-        target_term = server_current_term
+        # 按需导出菜单链接以供调试
+        if args.dump_menu:
+            dump_menu_links(cookies, session=sess)
 
-    # 导出菜单链接以供调试
-    dump_menu_links(cookies)
+        result = {}
 
-    result = {}
-
-    # ---- 学期信息 / 开学日期 ----
-    if args.mode in ("info", "all"):
-        info = fetch_semester_info(cookies, target_term)
-        result["学期信息"] = info
-        print("\n========== 学期信息 ==========")
-        for k, v in info.items():
-            print("  %s: %s" % (k, v))
-
-    # ---- 课表 ----
-    if args.mode in ("schedule", "all"):
-        html = fetch_schedule_html(cookies, term=target_term, week=args.week, kbjcmsid=args.kbjcmsid)
-        courses, remarks = parse_schedule(html)
-        courses_sorted = sorted(courses, key=lambda c: (c["星期序号"], c["节次"]))
-        result["学期"]   = target_term
-        result["课程"]   = courses_sorted
-        result["备注"]   = remarks
-        
-        # 顺便获取学期信息（含开学日期）以自动推算开学时间
-        try:
-            info = fetch_semester_info(cookies, target_term)
+        # ---- 学期信息 / 开学日期 ----
+        if args.mode in ("info", "all"):
+            info = fetch_semester_info(cookies, target_term, main_page_html=main_page_html, session=sess)
             result["学期信息"] = info
-        except Exception as e:
-            print("[!] 自动获取学期信息失败:", e)
+            print("\n========== 学期信息 ==========")
+            for k, v in info.items():
+                print("  %s: %s" % (k, v))
 
-        print("\n========== 课表（%s，共 %d 门次） ==========" % (target_term, len(courses)))
+        # ---- 课表 ----
+        if args.mode in ("schedule", "all"):
+            if (
+                cached_schedule_html
+                and not args.week
+                and not args.kbjcmsid
+                and ("courselists" in cached_schedule_html or "qz-weeklyTable" in cached_schedule_html)
+            ):
+                html = cached_schedule_html
+            else:
+                html = fetch_schedule_html(
+                    cookies, term=target_term, week=args.week, kbjcmsid=args.kbjcmsid, session=sess
+                )
+            courses, remarks = parse_schedule(html)
+            courses_sorted = sorted(courses, key=lambda c: (c["星期序号"], c["节次"]))
+            result["学期"]   = target_term
+            result["课程"]   = courses_sorted
+            result["备注"]   = remarks
+            
+            # 顺便获取学期信息（含开学日期）以自动推算开学时间
+            if "学期信息" not in result:
+                try:
+                    info = fetch_semester_info(cookies, target_term, main_page_html=main_page_html, session=sess)
+                    result["学期信息"] = info
+                except Exception as e:
+                    print("[!] 自动获取学期信息失败:", e)
 
-        for c in courses_sorted:
-            print("  {星期} {大节}({节次}节) {上课时间} | {课程名} | {教师} | 第{周次}周 | {地点}".format(**c))
-        if remarks:
-            print("\n---- 备注/实践类课程 ----")
-            for r in remarks:
-                print("  *", r)
+            print("\n========== 课表（%s，共 %d 门次） ==========" % (target_term, len(courses)))
 
-    # ---- 考试安排 ----
-    if args.mode in ("exam", "all"):
-        exams = fetch_exams(cookies, target_term)
-        result["考试安排"] = exams
-        print("\n========== 考试安排（%d 场） ==========" % len(exams))
-        for e in exams:
-            print("  ", " | ".join(str(v) for v in e.values() if v))
+            for c in courses_sorted:
+                print("  {星期} {大节}({节次}节) {上课时间} | {课程名} | {教师} | 第{周次}周 | {地点}".format(**c))
+            if remarks:
+                print("\n---- 备注/实践类课程 ----")
+                for r in remarks:
+                    print("  *", r)
 
-    # ---- 成绩 ----
-    if args.mode in ("grade", "all"):
-        grades = fetch_grades(cookies, args.term)
-        result["成绩"] = grades
-        print("\n========== 课程成绩（%d 条） ==========" % len(grades))
-        for g in grades:
-            print("  ", " | ".join(str(v) for v in g.values() if v))
+        # ---- 考试安排 ----
+        if args.mode in ("exam", "all"):
+            exams = fetch_exams(cookies, target_term, session=sess)
+            result["考试安排"] = exams
+            print("\n========== 考试安排（%d 场） ==========" % len(exams))
+            for e in exams:
+                print("  ", " | ".join(str(v) for v in e.values() if v))
 
-    # ---- 落盘 ----
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2)
-        print("\n[+] 已保存到 %s" % args.out)
+        # ---- 成绩 ----
+        if args.mode in ("grade", "all"):
+            grades = fetch_grades(cookies, args.term, session=sess)
+            result["成绩"] = grades
+            print("\n========== 课程成绩（%d 条） ==========" % len(grades))
+            for g in grades:
+                print("  ", " | ".join(str(v) for v in g.values() if v))
+
+        # ---- 落盘 ----
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+            print("\n[+] 已保存到 %s" % args.out)
+    finally:
+        sess.close()
 
 
 if __name__ == "__main__":
