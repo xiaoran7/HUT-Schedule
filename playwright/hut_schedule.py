@@ -591,6 +591,21 @@ def parse_schedule(html):
     return courses, remarks
 
 
+_TERM_RE = re.compile(r"^\d{4}-\d{4}-\d+$")
+
+
+def _resolve_debug_html_path(name_prefix: str, raw_term) -> Path:
+    """构造并校验调试 HTML 文件路径，确保文件严格落在 scratch/ 目录内。"""
+    raw_term_str = "" if raw_term is None else str(raw_term).strip()
+    safe_term = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_term_str).strip("_") or "all"
+    scratch_dir = Path("scratch").resolve()
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    debug_path = (scratch_dir / f"debug_{name_prefix}_{safe_term}_page1.html").resolve()
+    if debug_path.parent != scratch_dir:
+        raise ValueError(f"不安全的调试输出路径: {debug_path}")
+    return debug_path
+
+
 def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") -> list:
     """
     通用分页拉取所有数据。
@@ -614,8 +629,10 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") ->
         # 调试保存第一页
         try:
             name_prefix = "exam" if "xsksap_list" in url else "grade"
-            os.makedirs("scratch", exist_ok=True)
-            with open(f"scratch/debug_{name_prefix}_{payload.get('xnxqid') or payload.get('kksj')}_page1.html", "w", encoding="utf-8") as f:
+            debug_path = _resolve_debug_html_path(
+                name_prefix, payload.get("xnxqid") or payload.get("kksj")
+            )
+            with open(debug_path, "w", encoding="utf-8") as f:
                 f.write(r.text)
         except Exception:
             pass
@@ -674,8 +691,9 @@ def fetch_server_terms(cookies: dict) -> tuple:
             all_terms = []
             current_term = None
             for opt in options:
-                val = opt.get("value", "").strip()
-                if val:
+                raw_val = opt.get("value")
+                val = raw_val.strip() if isinstance(raw_val, str) else ""
+                if val and _TERM_RE.fullmatch(val):
                     all_terms.append(val)
                     if opt.has_attr("selected") or "selected" in opt.attrs:
                         current_term = val
