@@ -148,7 +148,16 @@ _CN_NUM = {"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九"
 def save_cookies(cookies: dict):
     """把 cookie 字典 + 时间戳写到本地缓存文件。"""
     data = {"ts": time.time(), "cookies": cookies}
-    with open(SESSION_FILE, "w", encoding="utf-8") as f:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(SESSION_FILE, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if os.name == "posix":
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                os.chmod(SESSION_FILE, 0o600)
         json.dump(data, f)
 
 
