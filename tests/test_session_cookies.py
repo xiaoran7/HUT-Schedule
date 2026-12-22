@@ -9,7 +9,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -168,7 +168,7 @@ class TestSessionCookies(unittest.TestCase):
                 os_name_ctx = (
                     mock.patch.object(os, "name", "nt")
                     if os.name != "nt"
-                    else mock.nullcontext()
+                    else nullcontext()
                 )
                 with mock.patch.object(mod, "SESSION_FILE", session_file), os_name_ctx:
                     first = {"JSESSIONID": "win-1"}
