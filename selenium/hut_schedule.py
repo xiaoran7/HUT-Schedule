@@ -550,7 +550,37 @@ def parse_schedule(html):
     return courses, remarks
 
 
-def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") -> list:
+_TERM_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]+$")
+
+
+def _resolve_debug_html_path(name_prefix: str, raw_term) -> Path:
+    """构造并校验调试 HTML 文件路径，确保文件严格落在当前工作目录的 scratch/ 内。"""
+    raw_term_str = "" if raw_term is None else str(raw_term).strip()
+    safe_term = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_term_str).strip("_") or "all"
+
+    expected_scratch = Path.cwd().resolve() / "scratch"
+    raw_scratch = Path("scratch")
+    if raw_scratch.is_symlink() or (hasattr(raw_scratch, "is_junction") and raw_scratch.is_junction()):
+        raise ValueError(f"不安全的调试目录（不允许符号链接）: {raw_scratch}")
+    if raw_scratch.exists() and not raw_scratch.is_dir():
+        raise ValueError(f"不安全的调试目录（非目录）: {raw_scratch}")
+
+    scratch_dir = raw_scratch.resolve()
+    if scratch_dir != expected_scratch:
+        raise ValueError(f"不安全的调试目录路径: {scratch_dir}")
+
+    candidate = scratch_dir / f"debug_{name_prefix}_{safe_term}_page1.html"
+    if candidate.is_symlink():
+        raise ValueError(f"不安全的调试输出路径（不允许符号链接）: {candidate}")
+    debug_path = candidate.resolve()
+    if debug_path.parent != expected_scratch:
+        raise ValueError(f"不安全的调试输出路径: {debug_path}")
+
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    return debug_path
+
+
+def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET", debug: bool = False) -> list:
     """
     通用分页拉取所有数据。
     """
@@ -570,14 +600,17 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") ->
             
         r.encoding = r.apparent_encoding or "utf-8"
         
-        # 调试保存第一页
-        try:
-            name_prefix = "exam" if "xsksap_list" in url else "grade"
-            os.makedirs("scratch", exist_ok=True)
-            with open(f"scratch/debug_{name_prefix}_{payload.get('xnxqid') or payload.get('kksj')}_page1.html", "w", encoding="utf-8") as f:
-                f.write(r.text)
-        except Exception:
-            pass
+        # 仅在显式开启 --debug 时保存第一页调试内容，避免默认落盘学生明文成绩与考场信息
+        if debug:
+            try:
+                name_prefix = "exam" if "xsksap_list" in url else "grade"
+                debug_path = _resolve_debug_html_path(
+                    name_prefix, payload.get("xnxqid") or payload.get("kksj")
+                )
+                with open(debug_path, "w", encoding="utf-8") as f:
+                    f.write(r.text)
+            except Exception:
+                pass
 
         js = r.json()
         if js.get("code") == 0 and isinstance(js.get("data"), list):
@@ -633,8 +666,9 @@ def fetch_server_terms(cookies: dict) -> tuple:
             all_terms = []
             current_term = None
             for opt in options:
-                val = opt.get("value", "").strip()
-                if val:
+                raw_val = opt.get("value")
+                val = raw_val.strip() if isinstance(raw_val, str) else ""
+                if val and _TERM_RE.fullmatch(val):
                     all_terms.append(val)
                     if opt.has_attr("selected") or "selected" in opt.attrs:
                         current_term = val
@@ -644,6 +678,10 @@ def fetch_server_terms(cookies: dict) -> tuple:
             
             if current_term:
                 return current_term, all_terms
+            if options:
+                print(
+                    f"[!] 教务系统学期下拉框包含 {len(options)} 个选项，但均未通过格式校验，将回退至本地推算学期"
+                )
     except Exception as e:
         print(f"[!] 从教务系统解析学期列表失败: {e}")
     
@@ -665,7 +703,7 @@ def fetch_server_terms(cookies: dict) -> tuple:
 # 六、考试安排抓取与解析
 # ============================================================================
 
-def fetch_exams(cookies: dict, term: str) -> list:
+def fetch_exams(cookies: dict, term: str, debug: bool = False) -> list:
     """
     接口: GET /jsxsd/xsks/xsksap_list
     """
@@ -688,7 +726,7 @@ def fetch_exams(cookies: dict, term: str) -> list:
     print(f"[*] 正在请求考试安排 JSON 接口 (通过分页 helper): {url} 参数: {payload}")
     exams = []
     try:
-        raw_data = _fetch_all_pages(sess, url, payload, method="GET")
+        raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
         
         # 将 JSON 键映射为前端显示所需的标准中文表头名
         field_map = {
@@ -722,7 +760,7 @@ def fetch_exams(cookies: dict, term: str) -> list:
 # 七、成绩查询抓取与解析
 # ============================================================================
 
-def fetch_grades(cookies: dict, term: str) -> list:
+def fetch_grades(cookies: dict, term: str, debug: bool = False) -> list:
     """
     接口: GET /jsxsd/kscj/cjcx_list
     """
@@ -751,7 +789,7 @@ def fetch_grades(cookies: dict, term: str) -> list:
     print(f"[*] 正在请求课程成绩 API 接口 (通过分页 helper): {url} 参数: {payload}")
     grades = []
     try:
-        raw_data = _fetch_all_pages(sess, url, payload, method="GET")
+        raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
         
         # 将 JSON 键映射为前端显示所需的标准中文表头名
         field_map = {
@@ -839,6 +877,7 @@ def main():
                     choices=["schedule", "exam", "grade", "info", "all"],
                     help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all")
     ap.add_argument("--out",     default="", help="结果输出 JSON 文件；留空只打印不存盘")
+    ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试")
     args = ap.parse_args()
 
     # ---- 获取有效 Cookie ----
@@ -894,7 +933,7 @@ def main():
 
     # ---- 考试安排 ----
     if args.mode in ("exam", "all"):
-        exams = fetch_exams(cookies, target_term)
+        exams = fetch_exams(cookies, target_term, debug=args.debug)
         result["考试安排"] = exams
         print("\n========== 考试安排（%d 场） ==========" % len(exams))
         for e in exams:
@@ -902,7 +941,7 @@ def main():
 
     # ---- 成绩 ----
     if args.mode in ("grade", "all"):
-        grades = fetch_grades(cookies, args.term)
+        grades = fetch_grades(cookies, args.term, debug=args.debug)
         result["成绩"] = grades
         print("\n========== 课程成绩（%d 条） ==========" % len(grades))
         for g in grades:
