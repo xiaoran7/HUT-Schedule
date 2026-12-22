@@ -166,23 +166,56 @@ def load_cookies() -> dict | None:
     return None
 
 
-def validate_cookies(cookies: dict, session=None) -> tuple[bool, str | None]:
-    """用轻量请求验证 Cookie 是否仍有效（返回主页不是登录页则有效），并返回主页 HTML。"""
+def _is_waf_challenge(html: str | None) -> bool:
+    """判断页面正文是否为教务系统 WAF 浏览器校验页。"""
+    return bool(html) and (
+        "location.replace(location.href.split" in html
+        or "flashcookie.swf" in html
+    )
+
+
+def _is_cacheable_main_page_html(html: str | None) -> bool:
+    """仅在页面不含 WAF/登录页特征且包含周次信息时允许复用为主页 HTML 缓存。"""
+    if not html or _is_waf_challenge(html):
+        return False
+    if "欢迎登录" in html or "请先登录" in html or "RANDOMCODE" in html:
+        return False
+    return bool(re.search(r"第([一二三四五六七八九十]+|\d+)周", html))
+
+
+def _close_session(sess):
+    """安全关闭会话对象，兼容未实现 close() 的测试替身。"""
+    close = getattr(sess, "close", None)
+    if callable(close):
+        close()
+
+
+def _validate_cookies_with_html(cookies: dict, session=None) -> tuple[bool, str | None]:
+    """用轻量请求验证 Cookie 是否仍有效，并返回 (是否有效, 可复用的主页 HTML 或 None)。"""
     owns_session = session is None
     sess = session or _make_session(cookies)
     try:
         r = sess.get(MAIN_PAGE, timeout=8, allow_redirects=True)
         r.encoding = r.apparent_encoding or "utf-8"
-        # 避免将返回的登录页面误判为有效主页
-        if "欢迎登录" in r.text or "请先登录" in r.text or "RANDOMCODE" in r.text:
+        # 避免将返回的登录页面或 WAF 质询页误判为有效主页
+        if _is_waf_challenge(r.text) or "欢迎登录" in r.text or "请先登录" in r.text or "RANDOMCODE" in r.text:
             return False, None
         is_valid = "xsMainV" in r.url and ("第" in r.text or "退出" in r.text or "xsMain" in r.text or "首页" in r.text)
-        return (True, r.text) if is_valid else (False, None)
+        if not is_valid:
+            return False, None
+        cached_html = r.text if _is_cacheable_main_page_html(r.text) else None
+        return True, cached_html
     except Exception:
         return False, None
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
+
+
+def validate_cookies(cookies: dict, session=None) -> bool:
+    """用轻量请求验证 Cookie 是否仍有效（返回主页不是登录页则有效）。"""
+    is_valid, _ = _validate_cookies_with_html(cookies, session=session)
+    return is_valid
 
 
 # ============================================================================
@@ -329,13 +362,13 @@ def login_and_get_cookies(username, password, headless=False, wait_login=60):
 # 三、会话管理与直连登录
 # ============================================================================
 
-def login_by_requests(username, password) -> tuple[dict, str]:
-    """尝试通过 requests 直接登录 (CAS + SSO)，成功则返回 (Cookie 字典, 主页 HTML)。"""
+def _login_by_requests_with_html(username, password) -> tuple[dict, str | None]:
+    """尝试通过 requests 直接登录 (CAS + SSO)，成功则返回 (Cookie 字典, 可复用的主页 HTML 或 None)。"""
     import base64
     from Crypto.PublicKey import RSA
     from Crypto.Cipher import PKCS1_v1_5
     
-    s = requests.Session()
+    s = WafSession()
     try:
         s.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -383,41 +416,50 @@ def login_by_requests(username, password) -> tuple[dict, str]:
         r2 = s.post(url, data=data, headers=headers, timeout=20)
         r2.raise_for_status()
         
-        # 5. 验证是否成功登录教务系统 (通过轻量请求验证)
+        # 5. 验证是否成功登录教务系统 (通过轻量请求验证，走 WafSession 自动重试)
         r_main = s.get(MAIN_PAGE, timeout=15)
         r_main.encoding = r_main.apparent_encoding or "utf-8"
         
+        if _is_waf_challenge(r_main.text):
+            raise RuntimeError("教务系统返回 WAF 验证页，直连登录验证失败")
         if "欢迎登录" in r_main.text or "请先登录" in r_main.text or "RANDOMCODE" in r_main.text:
             raise RuntimeError("密码错误或登录失败（返回了登录页面）")
             
         if "xsMainV" in r_main.url or "第" in r_main.text or "xsMain" in r_main.text or "首页" in r_main.text:
             cookies_dict = s.cookies.get_dict()
             if cookies_dict:
-                return cookies_dict, r_main.text
+                cached_html = r_main.text if _is_cacheable_main_page_html(r_main.text) else None
+                return cookies_dict, cached_html
                 
         raise RuntimeError("密码错误或登录失败（未包含教务系统主页特征）")
     finally:
-        s.close()
+        _close_session(s)
 
 
-def get_valid_cookies(username, password, headless=False, relogin=False):
-    """返回 (有效 Cookie 字典, 主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
+def login_by_requests(username, password) -> dict:
+    """尝试通过 requests 直接登录 (CAS + SSO)，成功则返回 Cookie 字典。"""
+    cookies, _ = _login_by_requests_with_html(username, password)
+    return cookies
+
+
+def _get_valid_session(username, password, headless=False, relogin=False):
+    """返回 (有效 Cookie 字典, 可复用的主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
     if not relogin:
         cached = load_cookies()
         if cached:
             print("[*] 发现缓存 Cookie，验证有效性 ...")
             sess = _make_session(cached)
-            is_valid, main_html = validate_cookies(cached, session=sess)
+            is_valid, main_html = _validate_cookies_with_html(cached, session=sess)
             if is_valid:
                 print("[+] 缓存 Cookie 有效，跳过登录。")
                 return cached, main_html, sess
-            sess.close()
+            _close_session(sess)
             print("[!] 缓存 Cookie 已失效，重新登录。")
 
     # 优先使用 requests 登录
     try:
         print("[*] 尝试通过 requests 直接登录教务系统 ...")
-        cookies, main_html = login_by_requests(username, password)
+        cookies, main_html = _login_by_requests_with_html(username, password)
         print("[+] requests 登录成功！")
         save_cookies(cookies)
         return cookies, main_html, _make_session(cookies)
@@ -428,6 +470,15 @@ def get_valid_cookies(username, password, headless=False, relogin=False):
     return cookies, None, _make_session(cookies)
 
 
+def get_valid_cookies(username, password, headless=False, relogin=False) -> dict:
+    """返回有效 Cookie 字典；优先读缓存，失效则重新登录。"""
+    cookies, _, sess = _get_valid_session(
+        username, password, headless=headless, relogin=relogin
+    )
+    _close_session(sess)
+    return cookies
+
+
 
 class WafSession(requests.Session):
     """自定义 Session 类，自动拦截并重试 WAF 浏览器 Cookie 验证页。"""
@@ -436,7 +487,7 @@ class WafSession(requests.Session):
         for i in range(max_retries):
             r = super().request(method, url, *args, **kwargs)
             r.encoding = r.apparent_encoding or "utf-8"
-            if "location.replace(location.href.split" in r.text or "flashcookie.swf" in r.text:
+            if _is_waf_challenge(r.text):
                 print(f"[*] 检测到 WAF 验证防护，正在尝试第 {i+1} 次自动绕过重试: {url}")
                 time.sleep(1.2)
                 continue
@@ -474,7 +525,7 @@ def fetch_semester_info(cookies: dict, term: str, main_page_html: str | None = N
     sess = session or _make_session(cookies)
     try:
         # 拿当前周次（主页正文含"第N周"）
-        if not main_page_html:
+        if not _is_cacheable_main_page_html(main_page_html):
             r = sess.get(MAIN_PAGE, timeout=10)
             r.encoding = r.apparent_encoding or "utf-8"
             html_text = r.text
@@ -497,7 +548,7 @@ def fetch_semester_info(cookies: dict, term: str, main_page_html: str | None = N
             start_wk, end_wk = 1, 18
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
 
     # 推算开学日期
     semester_start = None
@@ -539,7 +590,7 @@ def fetch_schedule_html(cookies, term=TERM, week=WEEK, kbjcmsid=KBJCMSID, sessio
         return resp.text
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
 
 
 _LABELS = ["老师", "时间", "地点", "课程编号", "班级", "总人数", "考核方式", "总学时", "分组名", "网课群号"]
@@ -682,19 +733,17 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET") ->
     return all_items
 
 
-def fetch_server_terms(cookies: dict, session=None, return_html: bool = False) -> tuple:
+def fetch_server_terms(cookies: dict, session=None) -> tuple:
     """
     访问课表页面，从下拉框中解析当前活动学期和所有可选学期。
-    返回: (当前学期, [所有学期列表])；当 return_html=True 时返回 (当前学期, [所有学期列表], 页面HTML)。
+    返回: (当前学期, [所有学期列表])
     """
     owns_session = session is None
     sess = session or _make_session(cookies)
-    kb_html = None
     try:
         r = sess.get(KB_API, params={"viweType": "0"}, timeout=20)
         r.encoding = r.apparent_encoding or "utf-8"
-        kb_html = r.text
-        soup = BeautifulSoup(kb_html, "html.parser")
+        soup = BeautifulSoup(r.text, "html.parser")
         select_el = soup.find("select", id="xnxq01id")
         if select_el:
             options = select_el.find_all("option")
@@ -711,12 +760,12 @@ def fetch_server_terms(cookies: dict, session=None, return_html: bool = False) -
                 current_term = all_terms[0]
             
             if current_term:
-                return (current_term, all_terms, kb_html) if return_html else (current_term, all_terms)
+                return current_term, all_terms
     except Exception as e:
         print(f"[!] 从教务系统解析学期列表失败: {e}")
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
     
     # 兜底计算
     today = datetime.now()
@@ -729,7 +778,7 @@ def fetch_server_terms(cookies: dict, session=None, return_html: bool = False) -
         acad_year_start = year - 1
         semester_num = 2
     fallback_term = f"{acad_year_start}-{acad_year_start + 1}-{semester_num}"
-    return (fallback_term, [fallback_term], kb_html) if return_html else (fallback_term, [fallback_term])
+    return fallback_term, [fallback_term]
 
 
 # ============================================================================
@@ -790,7 +839,7 @@ def fetch_exams(cookies: dict, term: str, session=None) -> list:
         return exams
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
 
 
 # ============================================================================
@@ -861,7 +910,7 @@ def fetch_grades(cookies: dict, term: str, session=None) -> list:
         return grades
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
 
 
 def dump_menu_links(cookies: dict, session=None):
@@ -902,7 +951,7 @@ def dump_menu_links(cookies: dict, session=None):
         print(f"[!] 导出导航菜单失败: {e}")
     finally:
         if owns_session:
-            sess.close()
+            _close_session(sess)
 
 
 # ============================================================================
@@ -926,16 +975,15 @@ def main():
     args = ap.parse_args()
 
     # ---- 获取有效 Cookie 与共享会话 ----
-    cookies, main_page_html, sess = get_valid_cookies(
+    cookies, main_page_html, sess = _get_valid_session(
         args.user, args.pwd, headless=args.headless, relogin=args.relogin
     )
     try:
         # 仅在 --term 留空或为 auto 时从教务系统解析当前学期
         target_term = args.term
-        cached_schedule_html = None
         if not target_term or target_term == "auto":
-            server_current_term, server_all_terms, cached_schedule_html = fetch_server_terms(
-                cookies, session=sess, return_html=True
+            server_current_term, server_all_terms = fetch_server_terms(
+                cookies, session=sess
             )
             print(f"[+] 教务系统当前学期: {server_current_term}, 可选学期: {server_all_terms}")
             target_term = server_current_term
@@ -956,17 +1004,9 @@ def main():
 
         # ---- 课表 ----
         if args.mode in ("schedule", "all"):
-            if (
-                cached_schedule_html
-                and not args.week
-                and not args.kbjcmsid
-                and ("courselists" in cached_schedule_html or "qz-weeklyTable" in cached_schedule_html)
-            ):
-                html = cached_schedule_html
-            else:
-                html = fetch_schedule_html(
-                    cookies, term=target_term, week=args.week, kbjcmsid=args.kbjcmsid, session=sess
-                )
+            html = fetch_schedule_html(
+                cookies, term=target_term, week=args.week, kbjcmsid=args.kbjcmsid, session=sess
+            )
             courses, remarks = parse_schedule(html)
             courses_sorted = sorted(courses, key=lambda c: (c["星期序号"], c["节次"]))
             result["学期"]   = target_term
@@ -1012,7 +1052,7 @@ def main():
                 json.dump(result, f, ensure_ascii=False, indent=2)
             print("\n[+] 已保存到 %s" % args.out)
     finally:
-        sess.close()
+        _close_session(sess)
 
 
 if __name__ == "__main__":

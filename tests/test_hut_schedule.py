@@ -1,28 +1,39 @@
 # -*- coding: utf-8 -*-
-"""Regression tests for WafSession reuse, cached HTML reuse, and output parity
-in both playwright/hut_schedule.py and selenium/hut_schedule.py.
+"""Regression tests (unittest) for WafSession reuse, safe HTML caching,
+backwards-compatible public APIs, and output parity in both
+playwright/hut_schedule.py and selenium/hut_schedule.py.
 """
 
 import importlib.util
 import json
+import os
 import sys
+import tempfile
 import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
-import pytest
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = [
-    pytest.param(REPO_ROOT / "playwright" / "hut_schedule.py", id="playwright"),
-    pytest.param(REPO_ROOT / "selenium" / "hut_schedule.py", id="selenium"),
+    ("playwright", REPO_ROOT / "playwright" / "hut_schedule.py"),
+    ("selenium", REPO_ROOT / "selenium" / "hut_schedule.py"),
 ]
 
 MAIN_HTML = (
     "<!DOCTYPE html><html><head><title>学生个人中心</title></head>"
     "<body><div>当前教学周：第13周</div><a href='/logout'>退出</a></body></html>"
 )
+MAIN_HTML_NO_WEEK = (
+    "<!DOCTYPE html><html><head><title>学生个人中心</title></head>"
+    "<body><div>首页</div><a href='/logout'>退出</a></body></html>"
+)
+WAF_CHALLENGE_HTML = (
+    "<html><body><script>location.replace(location.href.split('#')[0])</script></body></html>"
+)
+LOGIN_PAGE_HTML = "<html><body><h1>欢迎登录</h1><input name='RANDOMCODE'/></body></html>"
 WEEK_JSON = json.dumps([{"qszc": 1, "jszc": 18}])
 SCHEDULE_HTML = """<!DOCTYPE html>
 <html><body>
@@ -45,13 +56,6 @@ SCHEDULE_HTML = """<!DOCTYPE html>
   </tr>
   <tr><td>备注</td><td>大学物理实验(1-8周); 毕业实习</td></tr>
 </table>
-</body></html>"""
-SCHEDULE_NO_TABLE_HTML = """<!DOCTYPE html>
-<html><body>
-<select id="xnxq01id">
-  <option value="2025-2026-2" selected="selected">2025-2026-2</option>
-</select>
-<div>空壳页</div>
 </body></html>"""
 EXAM_JSON = json.dumps({
     "code": 0,
@@ -79,6 +83,7 @@ def _load_crawler(script_path: Path, suffix: str):
     mod_name = f"hut_crawler_{script_path.parent.name}_{suffix}"
     spec = importlib.util.spec_from_file_location(mod_name, script_path)
     mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
 
@@ -113,10 +118,6 @@ class MockTransport:
                 transport.closed_sessions.append(self)
                 super().close()
 
-            def request(self, method, url, *args, **kwargs):
-                # Preserve WafSession.request retry logic by intercepting requests.Session.request
-                return super().request(method, url, *args, **kwargs)
-
         return MockWafSession
 
     def handle_request(self, method, url, *args, **kwargs):
@@ -132,6 +133,8 @@ class MockTransport:
         for key, value in self.overrides.items():
             if key in url:
                 body = value(url, params, data) if callable(value) else value
+                if isinstance(body, requests.Response):
+                    return body
                 return _make_response(url, body)
 
         if "/framework/xsMainV.htmlx" in url:
@@ -159,6 +162,22 @@ class MockTransport:
         return _request
 
 
+class _MinimalFakeSessionWithoutClose:
+    """Matches test doubles (e.g. PR #6 _FakeSession) that omit close()."""
+
+    def __init__(self, responses: dict[str, requests.Response]):
+        self._responses = responses
+
+    def get(self, url, params=None, timeout=20, allow_redirects=True):
+        for key, resp in self._responses.items():
+            if key in url:
+                return resp
+        return _make_response(url, "", status_code=404)
+
+    def post(self, url, data=None, timeout=20):
+        return self.get(url, params=data, timeout=timeout)
+
+
 def _setup_cached_session(mod, tmp_path: Path):
     session_file = tmp_path / ".hut_session.json"
     session_file.write_text(
@@ -168,241 +187,436 @@ def _setup_cached_session(mod, tmp_path: Path):
     mod.SESSION_FILE = session_file
 
 
-def _run_main(mod, argv: list[str], tmp_path: Path, transport: MockTransport, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(mod, "WafSession", transport.build_session_class(mod.WafSession))
-    monkeypatch.setattr(requests.Session, "request", transport.make_session_request_stub())
-    monkeypatch.setattr(sys, "argv", ["hut_schedule.py", *argv])
-    mod.main()
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_cached_mode_all_explicit_term_uses_one_session_and_seven_requests(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "mode_all_explicit")
-    _setup_cached_session(mod, tmp_path)
-    out_file = tmp_path / "out.json"
-    transport = MockTransport()
-
-    _run_main(mod, ["--mode", "all", "--term", "2025-2026-2", "--out", str(out_file)], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert len(transport.requests) == 7
-
-    urls = [r["url"] for r in transport.requests]
-    assert sum("/framework/xsMainV.htmlx" in u for u in urls) == 1
-    assert sum("/xskb/jxzlzc_xnxq_ajax" in u for u in urls) == 1
-    assert sum("/xskb/xskb_list.do" in u for u in urls) == 1
-    assert sum("/framework/xsMain_left.htmlx" in u for u in urls) == 0
-    assert not (tmp_path / "scratch" / "menu_links.txt").exists()
-
-    # Preserve server-side form-context request ordering
-    assert urls.index(mod.JWXT_BASE + "/xsks/xsksap_query") < urls.index(mod.JWXT_BASE + "/xsks/xsksap_list")
-    assert urls.index(mod.JWXT_BASE + "/kscj/cjcx_frm") < urls.index(mod.JWXT_BASE + "/kscj/cjcx_list")
-
-    payload = json.loads(out_file.read_text(encoding="utf-8"))
-    assert list(payload.keys()) == ["学期信息", "学期", "课程", "备注", "考试安排", "成绩"]
-    assert payload["学期信息"]["当前周次"] == 13
-    assert payload["学期"] == "2025-2026-2"
-    assert len(payload["课程"]) == 1
-    assert len(payload["考试安排"]) == 1
-    assert len(payload["成绩"]) == 1
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_cached_mode_schedule_explicit_term_uses_one_session_and_three_requests(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "mode_schedule_explicit")
-    _setup_cached_session(mod, tmp_path)
-    out_file = tmp_path / "schedule.json"
-    transport = MockTransport()
-
-    _run_main(mod, ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert len(transport.requests) == 3
-
-    urls = [r["url"] for r in transport.requests]
-    assert urls == [mod.MAIN_PAGE, mod.KB_API, mod.WEEK_API]
-
-    payload = json.loads(out_file.read_text(encoding="utf-8"))
-    assert list(payload.keys()) == ["学期", "课程", "备注", "学期信息"]
-    assert payload["学期信息"]["当前周次"] == 13
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-@pytest.mark.parametrize("mode,expected_reqs", [("schedule", 3), ("all", 7)])
-def test_term_auto_reuses_kb_html_when_week_and_kbjcmsid_empty(script_path, mode, expected_reqs, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, f"term_auto_{mode}")
-    _setup_cached_session(mod, tmp_path)
-    out_file = tmp_path / f"{mode}_auto.json"
-    transport = MockTransport()
-
-    _run_main(mod, ["--mode", mode, "--term", "auto", "--out", str(out_file)], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert len(transport.requests) == expected_reqs
-    assert sum(mod.KB_API in r["url"] for r in transport.requests) == 1
-
-    if mode == "all":
-        grade_reqs = [r for r in transport.requests if "/kscj/cjcx_list" in r["url"]]
-        assert len(grade_reqs) == 1
-        assert grade_reqs[0]["params"]["kksj"] == ""
-
-    payload = json.loads(out_file.read_text(encoding="utf-8"))
-    assert payload["学期"] == "2025-2026-2"
-    assert len(payload["课程"]) == 1
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-@pytest.mark.parametrize("extra_args", [["--week", "第13周"], ["--kbjcmsid", "2"]])
-def test_term_auto_refetches_kb_when_week_or_kbjcmsid_specified(script_path, extra_args, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, f"term_auto_{extra_args[0].lstrip('-')}")
-    _setup_cached_session(mod, tmp_path)
-    transport = MockTransport()
-
-    _run_main(mod, ["--mode", "schedule", "--term", "auto", *extra_args], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    kb_reqs = [r for r in transport.requests if mod.KB_API in r["url"]]
-    assert len(kb_reqs) == 2
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_term_auto_falls_back_when_cached_kb_html_lacks_schedule_markers(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "term_auto_fallback")
-    _setup_cached_session(mod, tmp_path)
-    call_count = {"kb": 0}
-
-    def kb_handler(_url, _params, _data):
-        call_count["kb"] += 1
-        return SCHEDULE_NO_TABLE_HTML if call_count["kb"] == 1 else SCHEDULE_HTML
-
-    transport = MockTransport(overrides={"/xskb/xskb_list.do": kb_handler})
-
-    _run_main(mod, ["--mode", "schedule", "--term", "auto"], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert call_count["kb"] == 2
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_dump_menu_opt_in_uses_shared_session_and_writes_file(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "dump_menu")
-    _setup_cached_session(mod, tmp_path)
-    transport = MockTransport()
-
-    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2", "--dump-menu"], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert sum("/framework/xsMain_left.htmlx" in r["url"] for r in transport.requests) == 1
-    menu_file = tmp_path / "scratch" / "menu_links.txt"
-    assert menu_file.exists()
-    assert "个人课表: /jsxsd/xskb/xskb_list.do" in menu_file.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_browser_fallback_fetches_main_page_once_in_semester_info(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "browser_fallback")
-    mod.SESSION_FILE = tmp_path / "missing_session.json"
-    transport = MockTransport()
-
-    monkeypatch.setattr(mod, "login_by_requests", mock.Mock(side_effect=RuntimeError("captcha required")))
-    monkeypatch.setattr(mod, "login_and_get_cookies", mock.Mock(return_value={"JSESSIONID": "browser-id"}))
-
-    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert [r["url"] for r in transport.requests] == [mod.MAIN_PAGE, mod.WEEK_API]
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_login_by_requests_reuses_main_page_html(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "login_requests")
-    mod.SESSION_FILE = tmp_path / "missing_session.json"
-    transport = MockTransport()
-
-    monkeypatch.setattr(mod, "login_by_requests", mock.Mock(return_value=({"JSESSIONID": "req-id"}, MAIN_HTML)))
-
-    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport, monkeypatch)
-
-    assert len(transport.sessions) == 1
-    assert len(transport.closed_sessions) == 1
-    assert [r["url"] for r in transport.requests] == [mod.WEEK_API]
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_standalone_helpers_work_without_session_argument(script_path, tmp_path, monkeypatch):
-    mod = _load_crawler(script_path, "standalone")
-    transport = MockTransport()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(mod, "WafSession", transport.build_session_class(mod.WafSession))
-    monkeypatch.setattr(requests.Session, "request", transport.make_session_request_stub())
-
-    cookies = {"JSESSIONID": "standalone-id"}
-    valid, html = mod.validate_cookies(cookies)
-    assert valid is True and "第13周" in html
-
-    term, terms = mod.fetch_server_terms(cookies)
-    assert term == "2025-2026-2" and terms == ["2025-2026-2", "2025-2026-1"]
-
-    info = mod.fetch_semester_info(cookies, "2025-2026-2")
-    assert info["当前周次"] == 13
-
-    sched_html = mod.fetch_schedule_html(cookies, term="2025-2026-2")
-    assert "qz-weeklyTable" in sched_html
-
-    exams = mod.fetch_exams(cookies, "2025-2026-2")
-    assert len(exams) == 1
-
-    grades = mod.fetch_grades(cookies, "2025-2026-2")
-    assert len(grades) == 1
-
-    mod.dump_menu_links(cookies)
-    assert (tmp_path / "scratch" / "menu_links.txt").exists()
-
-    # Every standalone call created and cleanly closed its own session
-    assert len(transport.sessions) == 7
-    assert len(transport.closed_sessions) == 7
-
-
-@pytest.mark.parametrize("script_path", SCRIPTS)
-def test_waf_session_retry_preserved(script_path, monkeypatch):
-    mod = _load_crawler(script_path, "waf_retry")
-    attempts = {"count": 0}
-
-    def fake_request(_self, method, url, *args, **kwargs):
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            return _make_response(url, "<script>location.replace(location.href.split('#')[0])</script>")
-        return _make_response(url, MAIN_HTML)
-
-    monkeypatch.setattr(requests.Session, "request", fake_request)
-    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
-
-    sess = mod._make_session({"JSESSIONID": "waf-id"})
+def _run_main(mod, argv: list[str], tmp_path: Path, transport: MockTransport):
+    prev_cwd = os.getcwd()
+    os.chdir(tmp_path)
     try:
-        resp = sess.get(mod.MAIN_PAGE)
-        assert attempts["count"] == 2
-        assert "第13周" in resp.text
+        with (
+            mock.patch.object(mod, "WafSession", transport.build_session_class(mod.WafSession)),
+            mock.patch.object(requests.Session, "request", transport.make_session_request_stub()),
+            mock.patch.object(sys, "argv", ["hut_schedule.py", *argv]),
+        ):
+            mod.main()
     finally:
-        sess.close()
+        os.chdir(prev_cwd)
 
 
-@pytest.mark.parametrize("mode", ["all", "schedule", "exam", "grade", "info"])
-def test_playwright_and_selenium_json_output_byte_identical(mode, tmp_path, monkeypatch):
-    outputs = {}
-    for idx, name in enumerate(["playwright", "selenium"]):
-        mod = _load_crawler(REPO_ROOT / name / "hut_schedule.py", f"parity_{mode}_{idx}")
-        sub = tmp_path / name
-        sub.mkdir()
-        _setup_cached_session(mod, sub)
-        out_file = sub / f"{mode}.json"
-        transport = MockTransport()
-        _run_main(mod, ["--mode", mode, "--term", "2025-2026-2", "--out", str(out_file)], sub, transport, monkeypatch)
-        outputs[name] = out_file.read_bytes()
+class HutScheduleRegressionTests(unittest.TestCase):
+    def test_cached_mode_all_explicit_term_uses_one_session_and_seven_requests(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"mode_all_explicit_{label}")
+                _setup_cached_session(mod, tmp_path)
+                out_file = tmp_path / "out.json"
+                transport = MockTransport()
 
-    assert outputs["playwright"] == outputs["selenium"]
+                _run_main(
+                    mod,
+                    ["--mode", "all", "--term", "2025-2026-2", "--out", str(out_file)],
+                    tmp_path,
+                    transport,
+                )
+
+                self.assertEqual(len(transport.sessions), 1)
+                self.assertEqual(len(transport.closed_sessions), 1)
+                self.assertEqual(len(transport.requests), 7)
+
+                urls = [r["url"] for r in transport.requests]
+                self.assertEqual(sum("/framework/xsMainV.htmlx" in u for u in urls), 1)
+                self.assertEqual(sum("/xskb/jxzlzc_xnxq_ajax" in u for u in urls), 1)
+                self.assertEqual(sum("/xskb/xskb_list.do" in u for u in urls), 1)
+                self.assertEqual(sum("/framework/xsMain_left.htmlx" in u for u in urls), 0)
+                self.assertFalse((tmp_path / "scratch" / "menu_links.txt").exists())
+
+                # Preserve server-side form-context request ordering
+                self.assertLess(
+                    urls.index(mod.JWXT_BASE + "/xsks/xsksap_query"),
+                    urls.index(mod.JWXT_BASE + "/xsks/xsksap_list"),
+                )
+                self.assertLess(
+                    urls.index(mod.JWXT_BASE + "/kscj/cjcx_frm"),
+                    urls.index(mod.JWXT_BASE + "/kscj/cjcx_list"),
+                )
+
+                payload = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(list(payload.keys()), ["学期信息", "学期", "课程", "备注", "考试安排", "成绩"])
+                self.assertEqual(payload["学期信息"]["当前周次"], 13)
+                self.assertEqual(payload["学期"], "2025-2026-2")
+                self.assertEqual(len(payload["课程"]), 1)
+                self.assertEqual(len(payload["考试安排"]), 1)
+                self.assertEqual(len(payload["成绩"]), 1)
+
+    def test_cached_mode_schedule_explicit_term_uses_one_session_and_three_requests(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"mode_schedule_explicit_{label}")
+                _setup_cached_session(mod, tmp_path)
+                out_file = tmp_path / "schedule.json"
+                transport = MockTransport()
+
+                _run_main(
+                    mod,
+                    ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)],
+                    tmp_path,
+                    transport,
+                )
+
+                self.assertEqual(len(transport.sessions), 1)
+                self.assertEqual(len(transport.closed_sessions), 1)
+                self.assertEqual(len(transport.requests), 3)
+
+                urls = [r["url"] for r in transport.requests]
+                self.assertEqual(urls, [mod.MAIN_PAGE, mod.KB_API, mod.WEEK_API])
+
+                payload = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(list(payload.keys()), ["学期", "课程", "备注", "学期信息"])
+                self.assertEqual(payload["学期信息"]["当前周次"], 13)
+
+    def test_term_auto_always_fetches_schedule_with_explicit_term_and_week_params(self):
+        for label, script_path in SCRIPTS:
+            for mode, expected_reqs in [("schedule", 4), ("all", 8)]:
+                with self.subTest(crawler=label, mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                    tmp_path = Path(tmpdir)
+                    mod = _load_crawler(script_path, f"term_auto_{mode}_{label}")
+                    _setup_cached_session(mod, tmp_path)
+                    out_file = tmp_path / f"{mode}_auto.json"
+                    transport = MockTransport()
+
+                    _run_main(
+                        mod,
+                        ["--mode", mode, "--term", "auto", "--out", str(out_file)],
+                        tmp_path,
+                        transport,
+                    )
+
+                    self.assertEqual(len(transport.sessions), 1)
+                    self.assertEqual(len(transport.closed_sessions), 1)
+                    self.assertEqual(len(transport.requests), expected_reqs)
+
+                    kb_reqs = [r for r in transport.requests if mod.KB_API in r["url"]]
+                    self.assertEqual(len(kb_reqs), 2)
+                    self.assertEqual(kb_reqs[0]["params"], {"viweType": "0"})
+                    self.assertEqual(
+                        kb_reqs[1]["params"],
+                        {"viweType": "0", "xnxq01id": "2025-2026-2", "zc": ""},
+                    )
+
+                    if mode == "all":
+                        grade_reqs = [r for r in transport.requests if "/kscj/cjcx_list" in r["url"]]
+                        self.assertEqual(len(grade_reqs), 1)
+                        self.assertEqual(grade_reqs[0]["params"]["kksj"], "")
+
+                    payload = json.loads(out_file.read_text(encoding="utf-8"))
+                    self.assertEqual(payload["学期"], "2025-2026-2")
+                    self.assertEqual(len(payload["课程"]), 1)
+
+    def test_dump_menu_opt_in_uses_shared_session_and_writes_file(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"dump_menu_{label}")
+                _setup_cached_session(mod, tmp_path)
+                transport = MockTransport()
+
+                _run_main(
+                    mod,
+                    ["--mode", "info", "--term", "2025-2026-2", "--dump-menu"],
+                    tmp_path,
+                    transport,
+                )
+
+                self.assertEqual(len(transport.sessions), 1)
+                self.assertEqual(len(transport.closed_sessions), 1)
+                self.assertEqual(
+                    sum("/framework/xsMain_left.htmlx" in r["url"] for r in transport.requests), 1
+                )
+                menu_file = tmp_path / "scratch" / "menu_links.txt"
+                self.assertTrue(menu_file.exists())
+                self.assertIn("个人课表: /jsxsd/xskb/xskb_list.do", menu_file.read_text(encoding="utf-8"))
+
+    def test_browser_fallback_fetches_main_page_once_in_semester_info(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"browser_fallback_{label}")
+                mod.SESSION_FILE = tmp_path / "missing_session.json"
+                transport = MockTransport()
+
+                with (
+                    mock.patch.object(mod, "_login_by_requests_with_html", side_effect=RuntimeError("captcha")),
+                    mock.patch.object(mod, "login_and_get_cookies", return_value={"JSESSIONID": "browser-id"}),
+                ):
+                    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport)
+
+                self.assertEqual(len(transport.sessions), 1)
+                self.assertEqual(len(transport.closed_sessions), 1)
+                self.assertEqual([r["url"] for r in transport.requests], [mod.MAIN_PAGE, mod.WEEK_API])
+
+    def test_login_by_requests_reuses_main_page_html(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"login_requests_{label}")
+                mod.SESSION_FILE = tmp_path / "missing_session.json"
+                transport = MockTransport()
+
+                with mock.patch.object(
+                    mod, "_login_by_requests_with_html", return_value=({"JSESSIONID": "req-id"}, MAIN_HTML)
+                ):
+                    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport)
+
+                self.assertEqual(len(transport.sessions), 1)
+                self.assertEqual(len(transport.closed_sessions), 1)
+                self.assertEqual([r["url"] for r in transport.requests], [mod.WEEK_API])
+
+    def test_public_apis_preserve_return_types_and_no_truthiness_trap(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"public_api_{label}")
+                _setup_cached_session(mod, tmp_path)
+
+                # 1. validate_cookies returns strict bool (False must be falsy!)
+                valid_transport = MockTransport()
+                with (
+                    mock.patch.object(mod, "WafSession", valid_transport.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", valid_transport.make_session_request_stub()),
+                ):
+                    res_valid = mod.validate_cookies({"JSESSIONID": "ok"})
+                self.assertIs(res_valid, True)
+                self.assertEqual(len(valid_transport.closed_sessions), 1)
+
+                for bad_name, bad_html in [("login", LOGIN_PAGE_HTML), ("waf", WAF_CHALLENGE_HTML)]:
+                    bad_transport = MockTransport(overrides={"/framework/xsMainV.htmlx": bad_html})
+                    with (
+                        mock.patch.object(mod, "WafSession", bad_transport.build_session_class(mod.WafSession)),
+                        mock.patch.object(requests.Session, "request", bad_transport.make_session_request_stub()),
+                        mock.patch.object(mod.time, "sleep", lambda _s: None),
+                    ):
+                        res_invalid = mod.validate_cookies({"JSESSIONID": "expired"})
+                    self.assertIs(res_invalid, False, msg=f"validate_cookies must return False for {bad_name}")
+                    self.assertFalse(bool(res_invalid))
+                    self.assertEqual(len(bad_transport.closed_sessions), 1)
+
+                # 2. get_valid_cookies returns dict and closes its WafSession internally
+                gvc_transport = MockTransport()
+                with (
+                    mock.patch.object(mod, "WafSession", gvc_transport.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", gvc_transport.make_session_request_stub()),
+                ):
+                    cookies = mod.get_valid_cookies("u", "p")
+                self.assertIsInstance(cookies, dict)
+                self.assertEqual(cookies, {"JSESSIONID": "cached-id"})
+                self.assertEqual(len(gvc_transport.sessions), 1)
+                self.assertEqual(len(gvc_transport.closed_sessions), 1)
+
+                # 3. login_by_requests returns dict
+                with mock.patch.object(
+                    mod, "_login_by_requests_with_html", return_value=({"JSESSIONID": "direct"}, MAIN_HTML)
+                ):
+                    direct_cookies = mod.login_by_requests("u", "p")
+                self.assertIsInstance(direct_cookies, dict)
+                self.assertEqual(direct_cookies, {"JSESSIONID": "direct"})
+
+    def test_waf_or_weekless_main_page_html_is_never_cached_and_falls_back(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"waf_cache_guard_{label}")
+
+                # Week-less main page is valid login, but cached HTML must be None
+                transport_no_week = MockTransport(overrides={"/framework/xsMainV.htmlx": MAIN_HTML_NO_WEEK})
+                with (
+                    mock.patch.object(mod, "WafSession", transport_no_week.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", transport_no_week.make_session_request_stub()),
+                ):
+                    is_valid, cached_html = mod._validate_cookies_with_html({"JSESSIONID": "ok"})
+                self.assertTrue(is_valid)
+                self.assertIsNone(cached_html)
+
+                # Passing WAF challenge HTML into fetch_semester_info must trigger a fresh WafSession fetch
+                transport_fresh = MockTransport()
+                with (
+                    mock.patch.object(mod, "WafSession", transport_fresh.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", transport_fresh.make_session_request_stub()),
+                ):
+                    info = mod.fetch_semester_info(
+                        {"JSESSIONID": "ok"}, "2025-2026-2", main_page_html=WAF_CHALLENGE_HTML
+                    )
+                self.assertEqual(info["当前周次"], 13)
+                self.assertIsNotNone(info["开学日期"])
+                self.assertEqual(
+                    [r["url"] for r in transport_fresh.requests], [mod.MAIN_PAGE, mod.WEEK_API]
+                )
+
+    def test_login_by_requests_uses_waf_session_and_rejects_persistent_waf(self):
+        from Crypto.PublicKey import RSA
+
+        rsa_pem = RSA.generate(1024).publickey().export_key().decode("utf-8")
+        cas_html = "<form><input name='execution' value='e1s1'/></form>"
+
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label, case="transient_waf"):
+                mod = _load_crawler(script_path, f"login_waf_retry_{label}")
+                main_calls = {"count": 0}
+
+                def fake_request(sess, method, url, *args, **kwargs):
+                    if "cas/login" in url and method.upper() == "GET":
+                        return _make_response(url, cas_html)
+                    if "jwt/publicKey" in url:
+                        return _make_response(url, rsa_pem)
+                    if "cas/login" in url and method.upper() == "POST":
+                        sess.cookies.set("JSESSIONID", "fresh-login-id", domain="jwxt.hut.edu.cn")
+                        return _make_response(url, "<html>ok</html>")
+                    if "/framework/xsMainV.htmlx" in url:
+                        main_calls["count"] += 1
+                        if main_calls["count"] == 1:
+                            return _make_response(url, WAF_CHALLENGE_HTML)
+                        return _make_response(url, MAIN_HTML)
+                    return _make_response(url, "", status_code=404)
+
+                transport = MockTransport()
+                with (
+                    mock.patch.object(mod, "WafSession", transport.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", fake_request),
+                    mock.patch.object(mod.time, "sleep", lambda _s: None),
+                ):
+                    cookies, cached_html = mod._login_by_requests_with_html("u", "p")
+                self.assertEqual(main_calls["count"], 2)
+                self.assertEqual(cookies.get("JSESSIONID"), "fresh-login-id")
+                self.assertEqual(cached_html, MAIN_HTML)
+                self.assertEqual(len(transport.closed_sessions), 1)
+
+            with self.subTest(crawler=label, case="persistent_waf"):
+                mod = _load_crawler(script_path, f"login_waf_fail_{label}")
+
+                def fake_request_waf(sess, method, url, *args, **kwargs):
+                    if "cas/login" in url and method.upper() == "GET":
+                        return _make_response(url, cas_html)
+                    if "jwt/publicKey" in url:
+                        return _make_response(url, rsa_pem)
+                    if "cas/login" in url and method.upper() == "POST":
+                        sess.cookies.set("JSESSIONID", "waf-id", domain="jwxt.hut.edu.cn")
+                        return _make_response(url, "<html>ok</html>")
+                    if "/framework/xsMainV.htmlx" in url:
+                        return _make_response(url, WAF_CHALLENGE_HTML)
+                    return _make_response(url, "", status_code=404)
+
+                transport = MockTransport()
+                with (
+                    mock.patch.object(mod, "WafSession", transport.build_session_class(mod.WafSession)),
+                    mock.patch.object(requests.Session, "request", fake_request_waf),
+                    mock.patch.object(mod.time, "sleep", lambda _s: None),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        mod._login_by_requests_with_html("u", "p")
+                self.assertEqual(len(transport.closed_sessions), 1)
+
+    def test_standalone_helpers_work_without_session_argument(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"standalone_{label}")
+                transport = MockTransport()
+                prev_cwd = os.getcwd()
+                os.chdir(tmp_path)
+                try:
+                    with (
+                        mock.patch.object(mod, "WafSession", transport.build_session_class(mod.WafSession)),
+                        mock.patch.object(requests.Session, "request", transport.make_session_request_stub()),
+                    ):
+                        cookies = {"JSESSIONID": "standalone-id"}
+                        self.assertIs(mod.validate_cookies(cookies), True)
+
+                        term, terms = mod.fetch_server_terms(cookies)
+                        self.assertEqual(term, "2025-2026-2")
+                        self.assertEqual(terms, ["2025-2026-2", "2025-2026-1"])
+
+                        info = mod.fetch_semester_info(cookies, "2025-2026-2")
+                        self.assertEqual(info["当前周次"], 13)
+
+                        sched_html = mod.fetch_schedule_html(cookies, term="2025-2026-2")
+                        self.assertIn("qz-weeklyTable", sched_html)
+
+                        exams = mod.fetch_exams(cookies, "2025-2026-2")
+                        self.assertEqual(len(exams), 1)
+
+                        grades = mod.fetch_grades(cookies, "2025-2026-2")
+                        self.assertEqual(len(grades), 1)
+
+                        mod.dump_menu_links(cookies)
+                        self.assertTrue((tmp_path / "scratch" / "menu_links.txt").exists())
+                finally:
+                    os.chdir(prev_cwd)
+
+                self.assertEqual(len(transport.sessions), 7)
+                self.assertEqual(len(transport.closed_sessions), 7)
+
+    def test_fake_session_without_close_method_is_supported(self):
+        """Compatibility check for PR #6's _FakeSession which does not define close()."""
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"no_close_{label}")
+                fake_sess = _MinimalFakeSessionWithoutClose({
+                    "/xskb/xskb_list.do": _make_response(mod.KB_API, SCHEDULE_HTML),
+                    "/framework/xsMainV.htmlx": _make_response(mod.MAIN_PAGE, MAIN_HTML),
+                    "/xskb/jxzlzc_xnxq_ajax": _make_response(mod.WEEK_API, WEEK_JSON),
+                })
+                with mock.patch.object(mod, "_make_session", return_value=fake_sess):
+                    current_term, all_terms = mod.fetch_server_terms({})
+                    self.assertEqual(current_term, "2025-2026-2")
+                    self.assertEqual(all_terms, ["2025-2026-2", "2025-2026-1"])
+                    self.assertIs(mod.validate_cookies({}), True)
+                    info = mod.fetch_semester_info({}, "2025-2026-2")
+                    self.assertEqual(info["当前周次"], 13)
+
+    def test_waf_session_retry_preserved(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"waf_retry_{label}")
+                attempts = {"count": 0}
+
+                def fake_request(_self, method, url, *args, **kwargs):
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        return _make_response(url, WAF_CHALLENGE_HTML)
+                    return _make_response(url, MAIN_HTML)
+
+                with (
+                    mock.patch.object(requests.Session, "request", fake_request),
+                    mock.patch.object(mod.time, "sleep", lambda _s: None),
+                ):
+                    sess = mod._make_session({"JSESSIONID": "waf-id"})
+                    try:
+                        resp = sess.get(mod.MAIN_PAGE)
+                        self.assertEqual(attempts["count"], 2)
+                        self.assertIn("第13周", resp.text)
+                    finally:
+                        sess.close()
+
+    def test_playwright_and_selenium_json_output_byte_identical(self):
+        for mode in ["all", "schedule", "exam", "grade", "info"]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                outputs = {}
+                for idx, (name, script_path) in enumerate(SCRIPTS):
+                    mod = _load_crawler(script_path, f"parity_{mode}_{idx}")
+                    sub = tmp_path / name
+                    sub.mkdir()
+                    _setup_cached_session(mod, sub)
+                    out_file = sub / f"{mode}.json"
+                    transport = MockTransport()
+                    _run_main(
+                        mod,
+                        ["--mode", mode, "--term", "2025-2026-2", "--out", str(out_file)],
+                        sub,
+                        transport,
+                    )
+                    outputs[name] = out_file.read_bytes()
+
+                self.assertEqual(outputs["playwright"], outputs["selenium"])
+
+
+if __name__ == "__main__":
+    unittest.main()

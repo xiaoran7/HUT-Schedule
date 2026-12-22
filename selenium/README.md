@@ -71,6 +71,7 @@ python hut_schedule.py --user "您的学号" --pwd "您的密码" --relogin --mo
 | `--out` | 空 | - | 结果输出的 JSON 路径 |
 | `--relogin`| `False` | 命令行加此参数即可 | 是否强制启动登录（不使用缓存） |
 | `--headless`| `False` | 命令行加此参数即可 | 兜底启动 Selenium 时是否采用无头模式 |
+| `--dump-menu`| `False` | 命令行加此参数即可 | 调试选项：抓取导航菜单链接并导出到 `scratch/menu_links.txt` |
 
 ---
 
