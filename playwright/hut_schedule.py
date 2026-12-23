@@ -733,6 +733,53 @@ def _resolve_debug_html_path(name_prefix: str, raw_term) -> Path:
     return debug_path
 
 
+def _parse_and_validate_page_response(resp, page: int) -> dict:
+    """校验分页接口单页 HTTP 状态与 JSON 业务结构，异常时立即抛出 RuntimeError。"""
+    status_code = getattr(resp, "status_code", None)
+    if status_code is not None and status_code >= 400:
+        raise RuntimeError(f"第 {page} 页 HTTP 请求失败，状态码: {status_code}")
+
+    try:
+        js = resp.json()
+    except Exception as exc:
+        raise RuntimeError(f"第 {page} 页响应 JSON 解析失败: {exc}") from exc
+
+    if not isinstance(js, dict):
+        raise RuntimeError(f"第 {page} 页接口响应格式异常（非 JSON 对象）: {type(js).__name__}")
+
+    code = js.get("code")
+    data = js.get("data")
+    if isinstance(code, bool) or code != 0 or not isinstance(data, list):
+        msg = js.get("msg") or js.get("message") or ""
+        summary = f"code={code!r}, msg={msg!r}" if msg else f"code={code!r}"
+        raise RuntimeError(f"第 {page} 页接口业务状态异常 ({summary}): {js}")
+
+    return js
+
+
+def _parse_total_count(js: dict) -> int:
+    """严格解析分页接口返回的 count 字段，缺失或非合法非负整数时抛出 RuntimeError。"""
+    if "count" not in js:
+        raise RuntimeError(f"第 1 页接口响应缺少总条数字段 count: {js}")
+
+    raw_count = js["count"]
+    if isinstance(raw_count, bool):
+        raise RuntimeError(f"第 1 页接口总条数字段 count 非法: {raw_count!r}")
+    if isinstance(raw_count, int):
+        total_count = raw_count
+    elif isinstance(raw_count, str):
+        try:
+            total_count = int(raw_count.strip())
+        except ValueError as exc:
+            raise RuntimeError(f"第 1 页接口总条数字段 count 非合法整数: {raw_count!r}") from exc
+    else:
+        raise RuntimeError(f"第 1 页接口总条数字段 count 非合法整数: {raw_count!r}")
+
+    if total_count < 0:
+        raise RuntimeError(f"第 1 页接口总条数字段 count 不能为负数: {total_count}")
+    return total_count
+
+
 def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET", debug: bool = False) -> list:
     """
     通用分页拉取所有数据。
@@ -741,65 +788,65 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET", de
     payload = base_payload.copy()
     payload["pageNum"] = "1"
     payload["pageSize"] = str(page_size)
-    
-    all_items = []
-    
-    try:
-        print(f"[*] 正在请求第 1 页: {url} 参数: {payload}")
-        if method == "GET":
-            r = sess.get(url, params=payload, timeout=20)
-        else:
-            r = sess.post(url, data=payload, timeout=20)
-            
-        r.encoding = r.apparent_encoding or "utf-8"
-        
-        # 仅在显式开启 --debug 时保存第一页调试内容，避免默认落盘学生明文成绩与考场信息
-        if debug:
-            try:
-                name_prefix = "exam" if "xsksap_list" in url else "grade"
-                debug_path = _resolve_debug_html_path(
-                    name_prefix, payload.get("xnxqid") or payload.get("kksj")
-                )
-                with open(debug_path, "w", encoding="utf-8") as f:
-                    f.write(r.text)
-            except Exception:
-                pass
 
-        js = r.json()
-        if js.get("code") == 0 and isinstance(js.get("data"), list):
-            data_list = js["data"]
-            all_items.extend(data_list)
-            total_count = js.get("count", 0)
-            try:
-                total_count = int(total_count)
-            except Exception:
-                total_count = len(data_list)
-                
-            print(f"[+] 第 1 页获取成功，返回 {len(data_list)} 条，总共 {total_count} 条记录")
-            
-            if total_count > page_size:
-                total_pages = math.ceil(total_count / page_size)
-                print(f"[*] 检测到多页数据，共 {total_pages} 页，开始拉取后续页面...")
-                for page in range(2, total_pages + 1):
-                    page_payload = payload.copy()
-                    page_payload["pageNum"] = str(page)
-                    print(f"[*] 正在请求第 {page}/{total_pages} 页: {url} 参数: {page_payload}")
-                    if method == "GET":
-                        r_page = sess.get(url, params=page_payload, timeout=20)
-                    else:
-                        r_page = sess.post(url, data=page_payload, timeout=20)
-                    r_page.encoding = r_page.apparent_encoding or "utf-8"
-                    js_page = r_page.json()
-                    if js_page.get("code") == 0 and isinstance(js_page.get("data"), list):
-                        all_items.extend(js_page["data"])
-                        print(f"[+] 第 {page} 页获取成功，当前追加 {len(js_page['data'])} 条记录")
-                    else:
-                        print(f"[!] 第 {page} 页获取失败: {js_page}")
-        else:
-            print(f"[!] 接口响应格式异常，未找到 code=0 或 data 列表。响应: {js}")
-    except Exception as e:
-        print(f"[!] 分页获取失败: {e}")
-        
+    all_items = []
+
+    print(f"[*] 正在请求第 1 页: {url} 参数: {payload}")
+    if method == "GET":
+        r = sess.get(url, params=payload, timeout=20)
+    else:
+        r = sess.post(url, data=payload, timeout=20)
+
+    r.encoding = r.apparent_encoding or "utf-8"
+
+    # 仅在显式开启 --debug 时保存第一页调试内容，避免默认落盘学生明文成绩与考场信息
+    if debug:
+        try:
+            name_prefix = "exam" if "xsksap_list" in url else "grade"
+            debug_path = _resolve_debug_html_path(
+                name_prefix, payload.get("xnxqid") or payload.get("kksj")
+            )
+            with open(debug_path, "w", encoding="utf-8") as f:
+                f.write(r.text)
+        except Exception:
+            pass
+
+    js = _parse_and_validate_page_response(r, page=1)
+    data_list = js["data"]
+    total_count = _parse_total_count(js)
+    all_items.extend(data_list)
+
+    print(f"[+] 第 1 页获取成功，返回 {len(data_list)} 条，总共 {total_count} 条记录")
+
+    if total_count > 0 and not data_list:
+        raise RuntimeError(f"第 1 页返回空列表，但预期共 {total_count} 条记录")
+
+    if total_count > page_size:
+        total_pages = math.ceil(total_count / page_size)
+        print(f"[*] 检测到多页数据，共 {total_pages} 页，开始拉取后续页面...")
+        for page in range(2, total_pages + 1):
+            page_payload = payload.copy()
+            page_payload["pageNum"] = str(page)
+            print(f"[*] 正在请求第 {page}/{total_pages} 页: {url} 参数: {page_payload}")
+            if method == "GET":
+                r_page = sess.get(url, params=page_payload, timeout=20)
+            else:
+                r_page = sess.post(url, data=page_payload, timeout=20)
+            r_page.encoding = r_page.apparent_encoding or "utf-8"
+            js_page = _parse_and_validate_page_response(r_page, page=page)
+            page_data = js_page["data"]
+            if not page_data:
+                raise RuntimeError(
+                    f"第 {page}/{total_pages} 页返回空列表，已获取 {len(all_items)} 条，预期共 {total_count} 条"
+                )
+            all_items.extend(page_data)
+            print(f"[+] 第 {page} 页获取成功，当前追加 {len(page_data)} 条记录")
+
+    if len(all_items) != total_count:
+        raise RuntimeError(
+            f"分页数据不完整：已获取 {len(all_items)} 条，预期共 {total_count} 条"
+        )
+
     return all_items
 
 
@@ -882,35 +929,31 @@ def fetch_exams(cookies: dict, term: str, session=None, debug: bool = False) -> 
         }
         
         print(f"[*] 正在请求考试安排 JSON 接口 (通过分页 helper): {url} 参数: {payload}")
+        raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
+
+        # 将 JSON 键映射为前端显示所需的标准中文表头名
+        field_map = {
+            "xqmc": "校区",
+            "ksxq": "考试校区",
+            "kssj": "考试时间",
+            "js_mc": "考场",
+            "kch": "课程编号",
+            "kskcmc": "课程名称",
+            "jsxm": "授课教师",
+            "zwh": "座位号",
+            "zkzh": "准考证号",
+            "ksccmc": "考试场次",
+            "bzywmc": "备注"
+        }
+
         exams = []
-        try:
-            raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
-            
-            # 将 JSON 键映射为前端显示所需的标准中文表头名
-            field_map = {
-                "xqmc": "校区",
-                "ksxq": "考试校区",
-                "kssj": "考试时间",
-                "js_mc": "考场",
-                "kch": "课程编号",
-                "kskcmc": "课程名称",
-                "jsxm": "授课教师",
-                "zwh": "座位号",
-                "zkzh": "准考证号",
-                "ksccmc": "考试场次",
-                "bzywmc": "备注"
-            }
-            
-            for item in raw_data:
-                row = {}
-                for json_key, ch_name in field_map.items():
-                    val = item.get(json_key)
-                    row[ch_name] = str(val).strip() if val is not None else ""
-                exams.append(row)
-            print(f"[+] 考试安排拉取成功，共获得 {len(exams)} 条考试安排记录。")
-        except Exception as e:
-            print(f"[!] 解析考试安排接口响应失败: {e}")
-                
+        for item in raw_data:
+            row = {}
+            for json_key, ch_name in field_map.items():
+                val = item.get(json_key)
+                row[ch_name] = str(val).strip() if val is not None else ""
+            exams.append(row)
+        print(f"[+] 考试安排拉取成功，共获得 {len(exams)} 条考试安排记录。")
         return exams
     finally:
         if owns_session:
@@ -949,39 +992,35 @@ def fetch_grades(cookies: dict, term: str, session=None, debug: bool = False) ->
         }
         
         print(f"[*] 正在请求课程成绩 API 接口 (通过分页 helper): {url} 参数: {payload}")
+        raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
+
+        # 将 JSON 键映射为前端显示所需的标准中文表头名
+        field_map = {
+            "xnxqid": "开课学期",
+            "kch": "课程编号",
+            "kc_mc": "课程名称",
+            "ksdw": "开课单位",
+            "zcjstr": "成绩",
+            "cjbs": "成绩标识",
+            "xf": "学分",
+            "zxs": "总学时",
+            "jd": "绩点",
+            "ksfs": "考核方式",
+            "ksxz": "考试性质",
+            "kcsx": "课程属性",
+            "kcxzmc": "课程性质",
+            "bcxq": "补重学期",
+            "txklb": "通选课类别"
+        }
+
         grades = []
-        try:
-            raw_data = _fetch_all_pages(sess, url, payload, method="GET", debug=debug)
-            
-            # 将 JSON 键映射为前端显示所需的标准中文表头名
-            field_map = {
-                "xnxqid": "开课学期",
-                "kch": "课程编号",
-                "kc_mc": "课程名称",
-                "ksdw": "开课单位",
-                "zcjstr": "成绩",
-                "cjbs": "成绩标识",
-                "xf": "学分",
-                "zxs": "总学时",
-                "jd": "绩点",
-                "ksfs": "考核方式",
-                "ksxz": "考试性质",
-                "kcsx": "课程属性",
-                "kcxzmc": "课程性质",
-                "bcxq": "补重学期",
-                "txklb": "通选课类别"
-            }
-            
-            for item in raw_data:
-                row = {}
-                for json_key, ch_name in field_map.items():
-                    val = item.get(json_key)
-                    row[ch_name] = str(val).strip() if val is not None else ""
-                grades.append(row)
-            print(f"[+] 成绩拉取成功，共获得 {len(grades)} 门课程成绩记录。")
-        except Exception as e:
-            print(f"[!] 解析成绩接口响应失败: {e}")
-            
+        for item in raw_data:
+            row = {}
+            for json_key, ch_name in field_map.items():
+                val = item.get(json_key)
+                row[ch_name] = str(val).strip() if val is not None else ""
+            grades.append(row)
+        print(f"[+] 成绩拉取成功，共获得 {len(grades)} 门课程成绩记录。")
         return grades
     finally:
         if owns_session:
