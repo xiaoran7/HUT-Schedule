@@ -39,7 +39,7 @@ jobs:
           python -m pip install "requests>=2.31" "beautifulsoup4>=4.12" "pycryptodome>=3.19.0"
 
       - name: Compile Python sources
-        run: python -m compileall -q playwright selenium tests
+        run: python -m compileall -q hut_schedule_core.py playwright selenium tests
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v

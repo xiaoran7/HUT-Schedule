@@ -9,7 +9,7 @@ Guidelines for contributors and coding agents working on `xiaoran7/HUT-Schedule`
   ```bash
   python -m pip install "requests>=2.31" "beautifulsoup4>=4.12" "pycryptodome>=3.19.0"
   ```
-- Install the three base dependencies above before running tests so importing `playwright/hut_schedule.py` does not trigger its import-time `pip install` helper.
+- Install the three base dependencies above before running full unit tests (`playwright/hut_schedule.py` now defers dependency auto-install until after CLI pre-flight parsing).
 - Playwright, Selenium, and browser binaries (Chromium/Chrome) are **not** required for unit tests.
 
 ## Local Verification
@@ -17,7 +17,7 @@ Guidelines for contributors and coding agents working on `xiaoran7/HUT-Schedule`
 Run the same checks executed by `.github/workflows/ci.yml`:
 
 ```bash
-python -m compileall -q playwright selenium tests
+python -m compileall -q hut_schedule_core.py playwright selenium tests
 python -m unittest discover -s tests -v
 ```
 
@@ -26,5 +26,5 @@ python -m unittest discover -s tests -v
 
 ## Architecture & Parity Rules
 
-- **Dual-engine parity**: `playwright/hut_schedule.py` and `selenium/hut_schedule.py` must maintain parity in CLI arguments, parsing behavior, session/cookie handling, and JSON output structure. Any shared bug fix or behavior change should be applied consistently to both engines and verified with unit tests.
+- **Shared core & dual-engine parity**: Shared non-browser logic lives in `hut_schedule_core.py`; `playwright/hut_schedule.py` and `selenium/hut_schedule.py` remain thin browser-fallback entrypoints bound via `bind_entrypoint()`. Keep shared fixes in `hut_schedule_core.py` and verify both entrypoints with unit tests.
 - **No unrequested runtime changes**: Keep CI, documentation, and tooling updates isolated from crawler runtime logic unless explicitly scoped.
