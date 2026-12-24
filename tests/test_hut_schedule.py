@@ -350,7 +350,12 @@ class HutScheduleRegressionTests(unittest.TestCase):
                     mock.patch.object(mod, "_login_by_requests_with_html", side_effect=RuntimeError("captcha")),
                     mock.patch.object(mod, "login_and_get_cookies", return_value={"JSESSIONID": "browser-id"}),
                 ):
-                    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport)
+                    _run_main(
+                        mod,
+                        ["--user", "testuser", "--pwd", "testpwd", "--mode", "info", "--term", "2025-2026-2"],
+                        tmp_path,
+                        transport,
+                    )
 
                 self.assertEqual(len(transport.sessions), 1)
                 self.assertEqual(len(transport.closed_sessions), 1)
@@ -367,7 +372,12 @@ class HutScheduleRegressionTests(unittest.TestCase):
                 with mock.patch.object(
                     mod, "_login_by_requests_with_html", return_value=({"JSESSIONID": "req-id"}, MAIN_HTML)
                 ):
-                    _run_main(mod, ["--mode", "info", "--term", "2025-2026-2"], tmp_path, transport)
+                    _run_main(
+                        mod,
+                        ["--user", "testuser", "--pwd", "testpwd", "--mode", "info", "--term", "2025-2026-2"],
+                        tmp_path,
+                        transport,
+                    )
 
                 self.assertEqual(len(transport.sessions), 1)
                 self.assertEqual(len(transport.closed_sessions), 1)
