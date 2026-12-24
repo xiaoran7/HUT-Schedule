@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Unit tests for unified pre-flight CLI validation, credential resolution,
 interactive onboarding, deferred dependency checks, --out validation,
-docstring accuracy, and top-level error handling across both scripts.
+docstring accuracy, and top-level error handling (including interactive
+secret redaction and argparse equivalence) across both engines.
 """
 
 import contextlib
@@ -431,125 +432,138 @@ class CliPreflightValidationTests(unittest.TestCase):
                 self.assertNotIn("env_top_secret", debug_out)
 
     def test_interactive_password_is_redacted_on_downstream_exception(self):
+        """Interactive getpass() secrets must be redacted in both concise and --debug errors
+        without retaining shared global state across runs."""
         for label, script_path in SCRIPTS:
-            for debug_flag in (False, True):
-                with (
-                    self.subTest(crawler=label, debug=debug_flag),
-                    tempfile.TemporaryDirectory() as tmpdir,
-                ):
-                    tmp_path = Path(tmpdir)
-                    mod = _load_crawler(script_path, f"tty_err_{label}_{debug_flag}")
-                    mod.SESSION_FILE = tmp_path / "missing_session.json"
-                    interactive_secret = "tty_only_secret_98765"
-
-                    clean_env = {
-                        k: v for k, v in os.environ.items()
-                        if k not in ("HUT_USERNAME", "HUT_PASSWORD")
-                    }
-                    argv = ["--mode", "info", "--term", "2025-2026-2"]
-                    if debug_flag:
-                        argv.append("--debug")
-
-                    stdout = io.StringIO()
-                    stderr = io.StringIO()
-                    with (
-                        mock.patch.dict(os.environ, clean_env, clear=True),
-                        mock.patch.object(sys, "stdin", _FakeTTYStdin(True)),
-                        mock.patch("builtins.input", return_value="20259999"),
-                        mock.patch.object(mod.getpass, "getpass", return_value=interactive_secret),
-                        mock.patch.object(
-                            mod,
-                            "_login_by_requests_with_html",
-                            side_effect=RuntimeError(f"requests auth failed: {interactive_secret}"),
-                        ),
-                        mock.patch.object(
-                            mod,
-                            "login_and_get_cookies",
-                            side_effect=RuntimeError(f"browser login failed: {interactive_secret}"),
-                        ),
-                        contextlib.redirect_stdout(stdout),
-                        contextlib.redirect_stderr(stderr),
-                    ):
-                        with self.assertRaises(SystemExit) as ctx:
-                            mod._run_cli(argv)
-
-                    self.assertEqual(ctx.exception.code, 1)
-                    out_text = stdout.getvalue()
-                    err_text = stderr.getvalue()
-                    self.assertNotIn(interactive_secret, out_text)
-                    self.assertNotIn(interactive_secret, err_text)
-                    self.assertIn("***", err_text)
-                    if debug_flag:
-                        self.assertIn("Traceback (most recent call last):", err_text)
-                    else:
-                        self.assertNotIn("Traceback (most recent call last):", err_text)
-
-                    # Verify no shared global secret state leaks into a subsequent call
-                    stderr_next = io.StringIO()
-                    with (
-                        mock.patch.dict(os.environ, clean_env, clear=True),
-                        mock.patch.object(
-                            mod,
-                            "main",
-                            side_effect=RuntimeError(f"unrelated message {interactive_secret}"),
-                        ),
-                        contextlib.redirect_stderr(stderr_next),
-                    ):
-                        with self.assertRaises(SystemExit) as ctx_next:
-                            mod._run_cli(["--mode", "info", "--term", "2025-2026-2"])
-                    self.assertEqual(ctx_next.exception.code, 1)
-                    self.assertIn(interactive_secret, stderr_next.getvalue())
-
-    def test_run_cli_matches_argparse_for_abbreviated_pwd_and_debug_flags(self):
-        for label, script_path in SCRIPTS:
-            with self.subTest(crawler=label):
-                mod = _load_crawler(script_path, f"arg_equiv_{label}")
+            with self.subTest(crawler=label), tempfile.TemporaryDirectory() as tmpdir:
+                tmp_path = Path(tmpdir)
+                mod = _load_crawler(script_path, f"tty_err_redact_{label}")
+                mod.SESSION_FILE = tmp_path / "missing_session.json"
                 clean_env = {
                     k: v for k, v in os.environ.items()
                     if k not in ("HUT_USERNAME", "HUT_PASSWORD")
                 }
 
-                # 1. Abbreviated --pw and --deb match argparse semantics
-                for pwd_argv in (
-                    ["--pw", "abbr_secret_pw", "--deb"],
-                    ["--pw=abbr_secret_pw", "--deb"],
+                # 1. Concise mode: interactive password redacted from both fallback log & stderr
+                stderr_concise = io.StringIO()
+                stdout_concise = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(sys, "stdin", _FakeTTYStdin(True)),
+                    mock.patch("builtins.input", return_value="20250088"),
+                    mock.patch.object(mod.getpass, "getpass", return_value="tty_super_secret_42"),
+                    mock.patch.object(
+                        mod,
+                        "_login_by_requests_with_html",
+                        side_effect=RuntimeError("cas error echoing tty_super_secret_42"),
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "login_and_get_cookies",
+                        side_effect=RuntimeError("browser error echoing tty_super_secret_42"),
+                    ),
+                    contextlib.redirect_stdout(stdout_concise),
+                    contextlib.redirect_stderr(stderr_concise),
                 ):
-                    stderr = io.StringIO()
-                    with (
-                        mock.patch.dict(os.environ, clean_env, clear=True),
-                        mock.patch.object(
-                            mod,
-                            "main",
-                            side_effect=RuntimeError("boom abbr_secret_pw"),
-                        ),
-                        contextlib.redirect_stderr(stderr),
-                    ):
-                        with self.assertRaises(SystemExit) as ctx:
-                            mod._run_cli(pwd_argv)
-                    self.assertEqual(ctx.exception.code, 1)
-                    err_text = stderr.getvalue()
-                    self.assertIn("Traceback (most recent call last):", err_text)
-                    self.assertNotIn("abbr_secret_pw", err_text)
-                    self.assertIn("***", err_text)
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod._run_cli(["--mode", "info", "--term", "2025-2026-2"])
 
-                # 2. Option value "--out=--debug" must not enable --debug traceback
-                stderr_val = io.StringIO()
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertNotIn("tty_super_secret_42", stdout_concise.getvalue())
+                self.assertNotIn("tty_super_secret_42", stderr_concise.getvalue())
+                self.assertIn("***", stderr_concise.getvalue())
+                self.assertNotIn("Traceback (most recent call last):", stderr_concise.getvalue())
+
+                # 2. --debug mode: interactive password also redacted from full traceback
+                stderr_debug = io.StringIO()
+                stdout_debug = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, clean_env, clear=True),
+                    mock.patch.object(sys, "stdin", _FakeTTYStdin(True)),
+                    mock.patch("builtins.input", return_value="20250088"),
+                    mock.patch.object(mod.getpass, "getpass", return_value="tty_debug_secret_99"),
+                    mock.patch.object(
+                        mod,
+                        "_login_by_requests_with_html",
+                        side_effect=RuntimeError("cas boom tty_debug_secret_99"),
+                    ),
+                    mock.patch.object(
+                        mod,
+                        "login_and_get_cookies",
+                        side_effect=RuntimeError("browser boom tty_debug_secret_99"),
+                    ),
+                    contextlib.redirect_stdout(stdout_debug),
+                    contextlib.redirect_stderr(stderr_debug),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod._run_cli(["--mode", "info", "--term", "2025-2026-2", "--debug"])
+
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertIn("Traceback (most recent call last):", stderr_debug.getvalue())
+                self.assertNotIn("tty_debug_secret_99", stdout_debug.getvalue())
+                self.assertNotIn("tty_debug_secret_99", stderr_debug.getvalue())
+                self.assertIn("***", stderr_debug.getvalue())
+
+                # 3. Verify no global state leaks secrets into a subsequent independent run
+                stderr_next = io.StringIO()
                 with (
                     mock.patch.dict(os.environ, clean_env, clear=True),
                     mock.patch.object(
                         mod,
                         "main",
-                        side_effect=RuntimeError("boom cli_val_pw"),
+                        side_effect=RuntimeError("unrelated error mentioning tty_super_secret_42"),
                     ),
-                    contextlib.redirect_stderr(stderr_val),
+                    contextlib.redirect_stderr(stderr_next),
                 ):
                     with self.assertRaises(SystemExit) as ctx:
-                        mod._run_cli(["--out=--debug", "--pw", "cli_val_pw"])
+                        mod._run_cli(["--mode", "info"])
                 self.assertEqual(ctx.exception.code, 1)
-                err_val_text = stderr_val.getvalue()
-                self.assertNotIn("Traceback (most recent call last):", err_val_text)
-                self.assertNotIn("cli_val_pw", err_val_text)
-                self.assertIn("***", err_val_text)
+                self.assertIn("tty_super_secret_42", stderr_next.getvalue())
+
+    def test_error_handler_matches_argparse_semantics(self):
+        """Error handler must reuse argparse parsing semantics for --debug and --pwd."""
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"argparse_equiv_{label}")
+
+                # 1. --pwd=--debug sets password to '--debug' and must NOT enable debug traceback
+                stderr_pwd_debug = io.StringIO()
+                with (
+                    mock.patch.object(mod, "main", side_effect=RuntimeError("bad login with --debug")),
+                    contextlib.redirect_stderr(stderr_pwd_debug),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod._run_cli(["--pwd=--debug"])
+                self.assertEqual(ctx.exception.code, 1)
+                out1 = stderr_pwd_debug.getvalue()
+                self.assertNotIn("Traceback (most recent call last):", out1)
+                self.assertIn("bad login with ***", out1)
+
+                # 2. '--debug' after '--' is not a debug flag
+                stderr_after_sep = io.StringIO()
+                with (
+                    mock.patch.object(mod, "main", side_effect=RuntimeError("boom after sep_pw")),
+                    contextlib.redirect_stderr(stderr_after_sep),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod._run_cli(["--pwd", "sep_pw", "--", "--debug"])
+                self.assertEqual(ctx.exception.code, 1)
+                out2 = stderr_after_sep.getvalue()
+                self.assertNotIn("Traceback (most recent call last):", out2)
+                self.assertNotIn("sep_pw", out2)
+
+                # 3. Unambiguous argparse prefix abbreviations (--pw / --deb) match argparse
+                stderr_abbrev = io.StringIO()
+                with (
+                    mock.patch.object(mod, "main", side_effect=RuntimeError("abbrev fail with abbrev_pw")),
+                    contextlib.redirect_stderr(stderr_abbrev),
+                ):
+                    with self.assertRaises(SystemExit) as ctx:
+                        mod._run_cli(["--pw", "abbrev_pw", "--deb"])
+                self.assertEqual(ctx.exception.code, 1)
+                out3 = stderr_abbrev.getvalue()
+                self.assertIn("Traceback (most recent call last):", out3)
+                self.assertNotIn("abbrev_pw", out3)
 
 
 if __name__ == "__main__":
