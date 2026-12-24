@@ -1167,5 +1167,201 @@ class PaginationIntegrityTests(unittest.TestCase):
                     self.assertEqual(len(transport.closed_sessions), 1)
 
 
+    def test_section_sort_key_edge_cases(self):
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"sort_key_{label}")
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "11-12", "课程名": "晚课"}),
+                    (1, 11, 12, "11-12", "晚课"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "01-02", "课程名": "早课"}),
+                    (1, 1, 2, "01-02", "早课"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "9", "课程名": "单节"}),
+                    (1, 9, 9, "9", "单节"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "1,2,3", "课程名": "连堂"}),
+                    (1, 1, 3, "1,2,3", "连堂"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "", "课程名": "无节次"}),
+                    (1, 999, 999, "", "无节次"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": "待定", "课程名": "实验"}),
+                    (1, 999, 999, "待定", "实验"),
+                )
+                self.assertEqual(
+                    mod._section_sort_key({"星期序号": 1, "节次": None, "课程名": None}),
+                    (1, 999, 999, "", ""),
+                )
+
+                sample = [
+                    {"星期序号": 1, "节次": "待定", "课程名": "实验课"},
+                    {"星期序号": 1, "节次": "11-12", "课程名": "公选课"},
+                    {"星期序号": 1, "节次": "3-4", "课程名": "线性代数"},
+                    {"星期序号": 1, "节次": "1,2,3", "课程名": "工程制图"},
+                    {"星期序号": 1, "节次": "1-2", "课程名": "数据结构"},
+                    {"星期序号": 1, "节次": "01-02", "课程名": "大学英语"},
+                    {"星期序号": 1, "节次": "9", "课程名": "形势与政策"},
+                    {"星期序号": 1, "节次": "9-10", "课程名": "概率论"},
+                    {"星期序号": 1, "节次": "1-2", "课程名": "高等数学"},
+                ]
+                ordered = sorted(sample, key=mod._section_sort_key)
+                self.assertEqual(
+                    [(c["节次"], c["课程名"]) for c in ordered],
+                    [
+                        ("01-02", "大学英语"),
+                        ("1-2", "数据结构"),
+                        ("1-2", "高等数学"),
+                        ("1,2,3", "工程制图"),
+                        ("3-4", "线性代数"),
+                        ("9", "形势与政策"),
+                        ("9-10", "概率论"),
+                        ("11-12", "公选课"),
+                        ("待定", "实验课"),
+                    ],
+                )
+
+    def test_schedule_export_sorts_sections_numerically_and_matches_across_crawlers(self):
+        multi_section_html = """<!DOCTYPE html>
+<html><body>
+<select id="xnxq01id">
+  <option value="2025-2026-2" selected="selected">2025-2026-2</option>
+</select>
+<table class="qz-weeklyTable">
+  <tr>
+    <td>第一大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">高等数学A</div>
+          <p class="qz-hasCourse-detaillists">老师：张教授 时间：1-8周[1-2节] 地点：崇德楼201</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学物理A</div>
+          <p class="qz-hasCourse-detaillists">老师：李教授 时间：9-16周[1-2节] 地点：崇德楼202</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">周末早课</div>
+          <p class="qz-hasCourse-detaillists">老师：周老师 时间：1-16周[01-02节] 地点：明德楼101</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">周末连堂</div>
+          <p class="qz-hasCourse-detaillists">老师：吴老师 时间：1-16周[1,2,3节] 地点：明德楼102</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td>第二大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">线性代数</div>
+          <p class="qz-hasCourse-detaillists">老师：王教授 时间：1-16周[3-4节] 地点：崇德楼301</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">周末实验</div>
+          <p class="qz-hasCourse-detaillists">老师：郑老师 时间：1-8周[3-4节] 地点：实验楼201</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td>第五大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">创新创业导论</div>
+          <p class="qz-hasCourse-detaillists">老师：赵老师 时间：1-8周[11-12节] 地点：崇德楼501</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">概率论与数理统计</div>
+          <p class="qz-hasCourse-detaillists">老师：钱老师 时间：1-16周[9-10节] 地点：崇德楼401</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">周末晚课</div>
+          <p class="qz-hasCourse-detaillists">老师：孙老师 时间：1-8周[11-12节] 地点：明德楼301</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">周末单节</div>
+          <p class="qz-hasCourse-detaillists">老师：陈老师 时间：1-8周[9节] 地点：明德楼302</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+</table>
+</body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            outputs = {}
+            for idx, (label, script_path) in enumerate(SCRIPTS):
+                with self.subTest(crawler=label):
+                    mod = _load_crawler(script_path, f"numeric_sort_{idx}")
+                    sub = tmp_path / label
+                    sub.mkdir()
+                    _setup_cached_session(mod, sub)
+                    out_file = sub / "schedule.json"
+                    transport = MockTransport(overrides={"/xskb/xskb_list.do": multi_section_html})
+
+                    _run_main(
+                        mod,
+                        ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)],
+                        sub,
+                        transport,
+                    )
+
+                    outputs[label] = out_file.read_bytes()
+                    payload = json.loads(outputs[label].decode("utf-8"))
+                    courses = payload["课程"]
+
+                    monday = [(c["节次"], c["课程名"]) for c in courses if c["星期序号"] == 1]
+                    sunday = [(c["节次"], c["课程名"]) for c in courses if c["星期序号"] == 7]
+
+                    self.assertEqual(
+                        monday,
+                        [
+                            ("1-2", "大学物理A"),
+                            ("1-2", "高等数学A"),
+                            ("3-4", "线性代数"),
+                            ("9-10", "概率论与数理统计"),
+                            ("11-12", "创新创业导论"),
+                        ],
+                    )
+                    self.assertEqual(
+                        sunday,
+                        [
+                            ("01-02", "周末早课"),
+                            ("1,2,3", "周末连堂"),
+                            ("3-4", "周末实验"),
+                            ("9", "周末单节"),
+                            ("11-12", "周末晚课"),
+                        ],
+                    )
+
+            self.assertEqual(outputs["playwright"], outputs["selenium"])
+
+
 if __name__ == "__main__":
     unittest.main()
