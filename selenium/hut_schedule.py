@@ -561,11 +561,35 @@ def _field(text, label):
     return m.group(1).strip() if m else ""
 
 
+_WEEK_SEGMENT_RE = re.compile(
+    r"(?P<nums>\d+(?:[-,]\d+)*)"
+    r"(?:"
+    r"周(?:\((?P<p1>[单双])周?\)|(?P<p2>[单双]))?"
+    r"|\((?P<p3>[单双])周?\)"
+    r"|(?P<p4>[单双])周"
+    r")"
+)
+
+
+def _parse_weeks(time_str):
+    if not time_str:
+        return ""
+    cleaned = re.sub(r"\s+", "", time_str)
+    cleaned = re.sub(r"[\[［][^\]］]*节[\]］]", "", cleaned)
+    cleaned = cleaned.replace("（", "(").replace("）", ")").replace("，", ",")
+    segments = []
+    for m in _WEEK_SEGMENT_RE.finditer(cleaned):
+        nums = m.group("nums")
+        parity = m.group("p1") or m.group("p2") or m.group("p3") or m.group("p4")
+        segments.append(f"{nums}({parity})" if parity else nums)
+    return ",".join(segments)
+
+
 def _parse_detail(text):
     text = re.sub(r"\s+", "", text)
     teacher  = _field(text, "老师")
     time_str = _field(text, "时间")
-    weeks = (re.search(r"([\d,\-]+)周", time_str) or [None, ""])[1] if time_str else ""
+    weeks = _parse_weeks(time_str)
     jc    = (re.search(r"\[([\d,\-]+)节\]", time_str) or [None, ""])[1] if time_str else ""
     place = _field(text, "地点")
     return {
