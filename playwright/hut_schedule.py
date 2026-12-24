@@ -727,6 +727,18 @@ def parse_schedule(html):
     return courses, remarks
 
 
+def _section_sort_key(course: dict) -> tuple:
+    """按星期序号与起止节次数值排序，无法解析时回退到末尾并按原始节次与课程名稳定排序。"""
+    raw_jc = "" if course.get("节次") is None else str(course.get("节次"))
+    nums = [int(x) for x in re.findall(r"\d+", raw_jc)]
+    if nums:
+        start_jc, end_jc = nums[0], nums[-1]
+    else:
+        start_jc, end_jc = 999, 999
+    course_name = "" if course.get("课程名") is None else str(course.get("课程名"))
+    return (course.get("星期序号", 999), start_jc, end_jc, raw_jc, course_name)
+
+
 _TERM_RE = re.compile(r"^[0-9]{4}-[0-9]{4}-[0-9]+$")
 
 
@@ -1174,7 +1186,7 @@ def main():
                 cookies, term=target_term, week=args.week, kbjcmsid=args.kbjcmsid, session=sess
             )
             courses, remarks = parse_schedule(html)
-            courses_sorted = sorted(courses, key=lambda c: (c["星期序号"], c["节次"]))
+            courses_sorted = sorted(courses, key=_section_sort_key)
             result["学期"]   = target_term
             result["课程"]   = courses_sorted
             result["备注"]   = remarks
