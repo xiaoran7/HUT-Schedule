@@ -617,6 +617,198 @@ class HutScheduleRegressionTests(unittest.TestCase):
 
                 self.assertEqual(outputs["playwright"], outputs["selenium"])
 
+    def test_parse_weeks_edge_cases_and_variants(self):
+        cases = [
+            ("1-16周[1-2节]", "1-16"),
+            ("1-8周[3-4节]", "1-8"),
+            ("1,3,5周[1-2节]", "1,3,5"),
+            ("1-15(单周)[1-2节]", "1-15(单)"),
+            ("2-16（双周）[3-4节]", "2-16(双)"),
+            ("1-15单周[9-10节]", "1-15(单)"),
+            ("2-16双周[5-6节]", "2-16(双)"),
+            ("1-15周(单)[1-2节]", "1-15(单)"),
+            ("2-16周（双）[1-2节]", "2-16(双)"),
+            ("1-15周(单周)[1-2节]", "1-15(单)"),
+            ("1-15(单)[1-2节]", "1-15(单)"),
+            ("1-8周,10-16周[1-2节]", "1-8,10-16"),
+            ("1-8周，10-16周[3-4节]", "1-8,10-16"),
+            ("1-7(单周),9-15(单周)[5-6节]", "1-7(单),9-15(单)"),
+            ("1-8周(单),10-16周（双）[7-8节]", "1-8(单),10-16(双)"),
+            ("1-8周,9-15单周[1-2节]", "1-8,9-15(单)"),
+            ("1-7,9-15(单周)[1-2节]", "1-7,9-15(单)"),
+            ("", ""),
+            (None, ""),
+            ("[1-2节]", ""),
+            ("待定[1-2节]", ""),
+        ]
+        for label, script_path in SCRIPTS:
+            mod = _load_crawler(script_path, f"parse_weeks_{label}")
+            for raw, expected in cases:
+                with self.subTest(crawler=label, raw=raw):
+                    self.assertEqual(mod._parse_weeks(raw), expected)
+
+            # _parse_detail on abnormal text without 周 must not crash
+            with self.subTest(crawler=label, case="detail_missing_week_char"):
+                detail = mod._parse_detail("老师：陈老师 时间：[1-2节] 地点：崇德楼101")
+                self.assertEqual(detail["周次"], "")
+                self.assertEqual(detail["节次"], "1-2")
+                self.assertEqual(detail["教师"], "陈老师")
+                self.assertEqual(detail["地点"], "崇德楼101")
+
+    def test_synthetic_schedule_week_parsing_and_parity(self):
+        synthetic_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <td>第一大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">高等数学A</div>
+          <p class="qz-hasCourse-detaillists">老师：张教授 时间：1-16周[1-2节] 地点：崇德楼201 课程编号：MATH101</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">工程制图</div>
+          <p class="qz-hasCourse-detaillists">老师：李老师 时间：1-8周[1-2节] 地点：明德楼102 课程编号：ENG102</p>
+        </li>
+      </ul>
+    </td>
+    <td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学体育</div>
+          <p class="qz-hasCourse-detaillists">老师：王教练 时间：1-7(单周),10-16周（双）[1-2节] 课程编号：PE101</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第二大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学物理实验</div>
+          <p class="qz-hasCourse-detaillists">老师：赵老师 时间：1-15(单周)[3-4节] 地点：实验楼301</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">电路实验</div>
+          <p class="qz-hasCourse-detaillists">老师：孙老师 时间：2-16（双周）[3-4节] 地点：实验楼302</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">形势与政策</div>
+          <p class="qz-hasCourse-detaillists">老师：周老师 时间：1,3,5周[3-4节] 地点：报告厅1</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第三大节</td>
+    <td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">概率论与数理统计</div>
+          <p class="qz-hasCourse-detaillists">老师：钱教授 时间：1-15周(单)[5-6节] 地点：崇德楼305</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">离散数学</div>
+          <p class="qz-hasCourse-detaillists">老师：吴教授 时间：2-16周（双）[5-6节] 地点：崇德楼306</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第四大节</td>
+    <td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">数据结构</div>
+          <p class="qz-hasCourse-detaillists">老师：郑教授 时间：1-8周,10-16周[7-8节] 地点：信息楼401</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">创新创业实践</div>
+          <p class="qz-hasCourse-detaillists">时间：1-8周，10-16周[7-8节] 地点：创新中心201</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td>
+  </tr>
+  <tr>
+    <td>第五大节</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">科技论文写作</div>
+          <p class="qz-hasCourse-detaillists">老师：冯教授 时间：1-15单周[9-10节] 地点：公共楼501</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+  <tr><td>备注</td><td>生产实习(17-18周); 劳动教育；毕业设计动员</td></tr>
+</table>
+</body></html>"""
+
+        expected_courses = [
+            ("高等数学A", "星期一", 1, "第一大节", "1-2", "1-16", "张教授", "崇德楼201"),
+            ("工程制图", "星期一", 1, "第一大节", "1-2", "1-8", "李老师", "明德楼102"),
+            ("大学体育", "星期三", 3, "第一大节", "1-2", "1-7(单),10-16(双)", "王教练", ""),
+            ("大学物理实验", "星期一", 1, "第二大节", "3-4", "1-15(单)", "赵老师", "实验楼301"),
+            ("电路实验", "星期一", 1, "第二大节", "3-4", "2-16(双)", "孙老师", "实验楼302"),
+            ("形势与政策", "星期二", 2, "第二大节", "3-4", "1,3,5", "周老师", "报告厅1"),
+            ("概率论与数理统计", "星期二", 2, "第三大节", "5-6", "1-15(单)", "钱教授", "崇德楼305"),
+            ("离散数学", "星期三", 3, "第三大节", "5-6", "2-16(双)", "吴教授", "崇德楼306"),
+            ("数据结构", "星期四", 4, "第四大节", "7-8", "1-8,10-16", "郑教授", "信息楼401"),
+            ("创新创业实践", "星期五", 5, "第四大节", "7-8", "1-8,10-16", "", "创新中心201"),
+            ("科技论文写作", "星期日", 7, "第五大节", "9-10", "1-15(单)", "冯教授", "公共楼501"),
+        ]
+        expected_remarks = ["生产实习(17-18周)", "劳动教育", "毕业设计动员"]
+
+        serialized = {}
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"synthetic_schedule_{label}")
+                courses, remarks = mod.parse_schedule(synthetic_html)
+                self.assertEqual(len(courses), len(expected_courses))
+                actual = [
+                    (
+                        c["课程名"],
+                        c["星期"],
+                        c["星期序号"],
+                        c["大节"],
+                        c["节次"],
+                        c["周次"],
+                        c["教师"],
+                        c["地点"],
+                    )
+                    for c in courses
+                ]
+                self.assertEqual(actual, expected_courses)
+                self.assertEqual(remarks, expected_remarks)
+                serialized[label] = json.dumps(
+                    {"课程": courses, "备注": remarks}, ensure_ascii=False, indent=2
+                ).encode("utf-8")
+
+        self.assertEqual(serialized["playwright"], serialized["selenium"])
+
+
     def test_section_sort_key_edge_cases(self):
         for label, script_path in SCRIPTS:
             with self.subTest(crawler=label):
