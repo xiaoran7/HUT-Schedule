@@ -578,7 +578,10 @@ def fetch_semester_info(cookies: dict, term: str, main_page_html: str | None = N
 # 五、课表抓取与解析
 # ============================================================================
 
-def fetch_schedule_html(cookies, term=TERM, week=WEEK, kbjcmsid=KBJCMSID, session=None):
+def fetch_schedule_html(cookies, term=None, week=None, kbjcmsid=None, session=None):
+    term = TERM if term is None else term
+    week = WEEK if week is None else week
+    kbjcmsid = KBJCMSID if kbjcmsid is None else kbjcmsid
     owns_session = session is None
     sess = session or _make_session(cookies)
     try:
@@ -1425,7 +1428,7 @@ def bind_entrypoint(
         "BeautifulSoup": BeautifulSoup,
         "USERNAME": USERNAME,
         "PASSWORD": PASSWORD,
-        "TERM": _get_default_term(),
+        "TERM": TERM,
         "WEEK": WEEK,
         "KBJCMSID": KBJCMSID,
         "CAS_LOGIN": CAS_LOGIN,

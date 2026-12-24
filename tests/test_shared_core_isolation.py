@@ -195,6 +195,55 @@ class SharedCoreIsolationTests(unittest.TestCase):
                 for flag in ("--user", "--pwd", "--term", "--week", "--kbjcmsid", "--headless", "--relogin", "--dump-menu", "--mode", "--out", "--debug"):
                     self.assertIn(flag, proc.stdout)
 
+    def test_explicit_core_term_override_preserved_across_both_entrypoints(self):
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        import hut_schedule_core
+
+        explicit_term = "2000-2001-2"
+
+        class _RecordingSession:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url, params=None, timeout=20, allow_redirects=True):
+                self.calls.append((url, dict(params or {})))
+                return _StubResp('<table class="qz-weeklyTable"></table>')
+
+            def close(self):
+                pass
+
+        with mock.patch.object(hut_schedule_core, "TERM", explicit_term):
+            # 1. Direct bind_entrypoint + empty args parsing for both engines
+            for engine, desc in [
+                ("Playwright", "湖南工业大学教务爬虫 (Playwright 版)"),
+                ("Selenium", "湖南工业大学教务爬虫"),
+            ]:
+                with self.subTest(mode="bind_entrypoint", engine=engine):
+                    ns = {"__name__": f"bound_{engine.lower()}"}
+                    hut_schedule_core.bind_entrypoint(
+                        ns,
+                        fallback_engine=engine,
+                        cli_description=desc,
+                    )
+                    self.assertEqual(ns["TERM"], explicit_term)
+                    parsed_empty = ns["_build_arg_parser"]().parse_args([])
+                    self.assertEqual(parsed_empty.term, explicit_term)
+                    parsed_cli = ns["_build_arg_parser"]().parse_args(["--term", "2025-2026-1"])
+                    self.assertEqual(parsed_cli.term, "2025-2026-1")
+
+            # 2. Loading real entrypoint modules preserves core.TERM in CLI parser & fetch_schedule_html
+            for label, script_path in [("playwright", PLAYWRIGHT_SCRIPT), ("selenium", SELENIUM_SCRIPT)]:
+                with self.subTest(mode="entrypoint_module", crawler=label):
+                    mod = _load_module(script_path, f"term_override_{label}")
+                    self.assertEqual(mod.TERM, explicit_term)
+                    self.assertEqual(mod._build_arg_parser().parse_args([]).term, explicit_term)
+
+                    rec_sess = _RecordingSession()
+                    mod.fetch_schedule_html({"JSESSIONID": "ok"}, session=rec_sess)
+                    self.assertEqual(len(rec_sess.calls), 1)
+                    self.assertEqual(rec_sess.calls[0][1].get("xnxq01id"), explicit_term)
+
 
 if __name__ == "__main__":
     unittest.main()
