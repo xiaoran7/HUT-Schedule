@@ -4,10 +4,11 @@
 ==========================
 
 功能：
-  1. 个人课表 (--mode schedule)  —— 默认
+  1. 个人课表 (--mode schedule)
   2. 考试安排 (--mode exam)
   3. 课程成绩 (--mode grade)
   4. 学期信息 (--mode info)      —— 含开学日期推算
+  5. 全部数据 (--mode all)       —— 默认（课表+考试+成绩+学期信息）
 
 关键接口（抓包确认）：
   登录   : https://mycas.hut.edu.cn/cas/login  (CAS SPA)
@@ -26,11 +27,12 @@ Cookie 持久化：
   playwright install chromium
 
 用法：
-  python hut_schedule.py                         # 课表（默认）
+  python hut_schedule.py                         # 全部（默认：课表+考试+成绩+学期信息，等同 --mode all）
+  python hut_schedule.py --mode schedule         # 个人课表
   python hut_schedule.py --mode exam             # 考试安排
   python hut_schedule.py --mode grade            # 课程成绩
   python hut_schedule.py --mode info             # 学期信息（含开学日期）
-  python hut_schedule.py --mode all              # 全部（课表+考试+成绩+学期信息）
+  python hut_schedule.py --mode all              # 全部（默认：课表+考试+成绩+学期信息）
   python hut_schedule.py --term 2025-2026-2 --out result.json
   python hut_schedule.py --relogin               # 强制重新登录，忽略缓存 Cookie
 """
@@ -76,9 +78,6 @@ def check_and_install_base_dependencies():
             sys.exit(1)
 
 
-# 启动时仅对基础运行依赖进行轻量级检测，不检测 Playwright 与浏览器内核
-check_and_install_base_dependencies()
-
 import sys
 from pathlib import Path
 
@@ -92,6 +91,7 @@ hut_schedule_core.bind_entrypoint(
     globals(),
     fallback_engine="Playwright",
     cli_description="湖南工业大学教务爬虫 (Playwright 版)",
+    auto_install_deps=True,
 )
 
 
@@ -235,7 +235,4 @@ def login_and_get_cookies(username, password, headless=False, wait_login=60):
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        sys.exit(1)
+    _run_cli()

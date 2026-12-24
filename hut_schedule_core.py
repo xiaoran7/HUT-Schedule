@@ -4,28 +4,40 @@
 ====================================
 
 包含与浏览器引擎无关的全部核心逻辑：
+  - 延迟依赖加载与离线 --help 支持
   - Cookie 持久化与校验
   - WAF 自动重试会话 (WafSession)
+  - 凭据优先级解析与交互式引导
   - CAS + SSO 直连登录
   - 课表、考试安排、课程成绩、学期信息抓取与解析
   - 通用动态分页与调试路径安全校验
-  - CLI 参数解析与主流程编排
+  - CLI 参数解析、输出路径校验、脱敏异常处理与主流程编排
 """
 
 import re
 import sys
 import os
 import json
+import getpass
+import inspect
 import tempfile
 import time
 import types
 import argparse
 import math
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import requests
-from bs4 import BeautifulSoup
+try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
 
 # ----------------------------------------------------------------------------
 # 配置区
@@ -78,9 +90,43 @@ SECTIONS = [
 _CN_NUM = {"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10,
            "十一":11,"十二":12,"十三":13,"十四":14,"十五":15,"十六":16,"十七":17,"十八":18}
 
-# 引擎级可参数化文案（由各引擎入口脚本在 bind_entrypoint 中覆盖）
+# 引擎级可参数化文案与行为（由各引擎入口脚本在 bind_entrypoint 中覆盖）
 BROWSER_ENGINE_NAME = "浏览器"
 CLI_DESCRIPTION = "湖南工业大学教务爬虫"
+AUTO_INSTALL_BASE_DEPS = False
+
+
+def _ensure_base_dependencies():
+    """在参数解析后检测并加载基础第三方依赖（requests / bs4 / pycryptodome）。"""
+    global requests, BeautifulSoup, WafSession
+    installer = globals().get("check_and_install_base_dependencies")
+    if AUTO_INSTALL_BASE_DEPS and callable(installer):
+        installer()
+        if requests is None or BeautifulSoup is None:
+            import importlib
+            importlib.invalidate_caches()
+        if requests is None:
+            import requests as _requests
+            requests = _requests
+            if not issubclass(WafSession, requests.Session):
+                WafSession = _build_waf_session_class(requests.Session, globals())
+        if BeautifulSoup is None:
+            from bs4 import BeautifulSoup as _BeautifulSoup
+            BeautifulSoup = _BeautifulSoup
+        return
+
+    missing = []
+    if requests is None:
+        missing.append("requests")
+    if BeautifulSoup is None:
+        missing.append("beautifulsoup4")
+    if missing:
+        print(
+            f"[!] 缺少基础运行依赖包: {', '.join(missing)}。"
+            "请先运行: pip install -r selenium/requirements.txt",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 # ============================================================================
@@ -285,7 +331,100 @@ def login_by_requests(username, password) -> dict:
     return cookies
 
 
-def _get_valid_session(username, password, headless=False, relogin=False, fallback_engine: str | None = None):
+_MISSING_CREDENTIALS_MSG = (
+    "[!] 缺少登录凭据（学号或密码为空），且当前终端不支持交互式输入。\n"
+    "    请通过以下任一方式提供凭据后重试：\n"
+    "      1. 命令行参数：--user <学号> --pwd <密码>\n"
+    "      2. 环境变量：设置 HUT_USERNAME 和 HUT_PASSWORD"
+)
+
+_EMPTY_INPUT_CREDENTIALS_MSG = (
+    "[!] 学号或密码不能为空，已取消登录。\n"
+    "    也可通过 --user/--pwd 参数或环境变量 HUT_USERNAME、HUT_PASSWORD 提供凭据。"
+)
+
+
+def _resolve_credentials(cli_user: str = "", cli_pwd: str = "") -> tuple[str, str]:
+    """按优先级解析凭据：命令行参数 > 环境变量 HUT_USERNAME/HUT_PASSWORD > 模块常量。"""
+    username = (
+        (cli_user or "").strip()
+        or os.environ.get("HUT_USERNAME", "").strip()
+        or (USERNAME or "").strip()
+    )
+    password = (
+        (cli_pwd or "")
+        or os.environ.get("HUT_PASSWORD", "")
+        or (PASSWORD or "")
+    )
+    return username, password
+
+
+def _is_interactive_stdin() -> bool:
+    """判断标准输入是否连接到交互式终端。"""
+    try:
+        return bool(sys.stdin and sys.stdin.isatty())
+    except Exception:
+        return False
+
+
+def _ensure_credentials(
+    username: str,
+    password: str,
+    *,
+    _secrets_sink: list[str] | None = None,
+) -> tuple[str, str]:
+    """在需要执行登录前确保学号与密码非空；交互终端下提示输入，非交互下立即报错退出。"""
+    username, password = _resolve_credentials(username, password)
+    if _secrets_sink is not None and password:
+        _secrets_sink.append(password)
+    if username and password:
+        return username, password
+
+    if _is_interactive_stdin():
+        try:
+            if not username:
+                username = input("请输入学号/账号: ").strip()
+            if not password:
+                password = getpass.getpass("请输入统一身份认证密码: ")
+                if _secrets_sink is not None and password:
+                    _secrets_sink.append(password)
+        except EOFError:
+            print(_MISSING_CREDENTIALS_MSG, file=sys.stderr)
+            sys.exit(2)
+        if not username or not password:
+            print(_EMPTY_INPUT_CREDENTIALS_MSG, file=sys.stderr)
+            sys.exit(2)
+        return username, password
+
+    print(_MISSING_CREDENTIALS_MSG, file=sys.stderr)
+    sys.exit(2)
+
+
+def _prepare_output_path(out_arg: str) -> Path | None:
+    """在登录前校验 --out 输出路径：拒绝目录路径，并自动创建缺失的父目录。"""
+    if not out_arg:
+        return None
+    out_path = Path(out_arg)
+    if out_arg.endswith(("/", "\\")) or out_path.is_dir():
+        print(f"[!] --out 参数不能是目录路径，请指定输出文件路径: {out_arg}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[!] 无法创建输出目录 {out_path.parent}: {e}", file=sys.stderr)
+        sys.exit(2)
+    return out_path
+
+
+def _get_valid_session(
+    username,
+    password,
+    headless=False,
+    relogin=False,
+    fallback_engine: str | None = None,
+    *,
+    _secrets_sink: list[str] | None = None,
+):
     """返回 (有效 Cookie 字典, 可复用的主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
     if not relogin:
         cached = load_cookies()
@@ -299,6 +438,10 @@ def _get_valid_session(username, password, headless=False, relogin=False, fallba
             _close_session(sess)
             print("[!] 缓存 Cookie 已失效，重新登录。")
 
+    username, password = _ensure_credentials(
+        username, password, _secrets_sink=_secrets_sink
+    )
+
     # 优先使用 requests 登录
     try:
         print("[*] 尝试通过 requests 直接登录教务系统 ...")
@@ -308,7 +451,8 @@ def _get_valid_session(username, password, headless=False, relogin=False, fallba
         return cookies, main_html, _make_session(cookies)
     except Exception as e:
         engine_label = BROWSER_ENGINE_NAME if fallback_engine is None else fallback_engine
-        print(f"[!] requests 登录失败: {e}。将使用 {engine_label} 兜底登录 ...")
+        err_detail = _sanitize_error_text(str(e), (password,)) if password else str(e)
+        print(f"[!] requests 登录失败: {err_detail}。将使用 {engine_label} 兜底登录 ...")
 
     cookies = login_and_get_cookies(username, password, headless=headless)
     return cookies, None, _make_session(cookies)
@@ -323,22 +467,36 @@ def get_valid_cookies(username, password, headless=False, relogin=False) -> dict
     return cookies
 
 
-class WafSession(requests.Session):
-    """自定义 Session 类，自动拦截并重试 WAF 浏览器 Cookie 验证页。"""
-    def request(self, method, url, *args, **kwargs):
-        max_retries = 3
-        for i in range(max_retries):
-            r = requests.Session.request(self, method, url, *args, **kwargs)
-            r.encoding = r.apparent_encoding or "utf-8"
-            if _is_waf_challenge(r.text):
-                print(f"[*] 检测到 WAF 验证防护，正在尝试第 {i+1} 次自动绕过重试: {url}")
-                time.sleep(1.2)
-                continue
-            return r
+def _waf_request(self, method, url, *args, **kwargs):
+    max_retries = 3
+    for i in range(max_retries):
+        r = requests.Session.request(self, method, url, *args, **kwargs)
+        r.encoding = r.apparent_encoding or "utf-8"
+        if _is_waf_challenge(r.text):
+            print(f"[*] 检测到 WAF 验证防护，正在尝试第 {i+1} 次自动绕过重试: {url}")
+            time.sleep(1.2)
+            continue
         return r
+    return r
 
 
-def _make_session(cookies: dict) -> requests.Session:
+def _build_waf_session_class(base_cls, namespace: dict | None = None):
+    req_fn = _rebind_function(_waf_request, namespace) if namespace is not None else _waf_request
+    return type(
+        "WafSession",
+        (base_cls,),
+        {
+            "__doc__": "自定义 Session 类，自动拦截并重试 WAF 浏览器 Cookie 验证页。",
+            "__module__": namespace.get("__name__", __name__) if namespace is not None else __name__,
+            "request": req_fn,
+        },
+    )
+
+
+WafSession = _build_waf_session_class(requests.Session if requests is not None else object)
+
+
+def _make_session(cookies: dict) -> "WafSession":
     """构造带 Cookie 的 requests Session。"""
     sess = WafSession()
     sess.headers.update({
@@ -933,10 +1091,27 @@ def dump_menu_links(cookies: dict, session=None):
 # 八、主入口
 # ============================================================================
 
-def main(description: str | None = None):
-    ap = argparse.ArgumentParser(description=CLI_DESCRIPTION if description is None else description)
-    ap.add_argument("--user",    default=USERNAME, help="学号")
-    ap.add_argument("--pwd",     default=PASSWORD, help="统一身份认证密码")
+class _SilentArgumentParser(argparse.ArgumentParser):
+    """不向 stderr 输出也不直接 sys.exit 的 ArgumentParser，用于异常回退解析。"""
+    def error(self, message):
+        raise ValueError(message)
+
+    def exit(self, status=0, message=None):
+        raise ValueError(message or "")
+
+
+def _build_arg_parser(
+    description: str | None = None,
+    *,
+    add_help: bool = True,
+    parser_cls=argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    ap = parser_cls(
+        description=CLI_DESCRIPTION if description is None else description,
+        add_help=add_help,
+    )
+    ap.add_argument("--user",    default="",       help="学号（也支持环境变量 HUT_USERNAME）")
+    ap.add_argument("--pwd",     default="",       help="统一身份认证密码（也支持环境变量 HUT_PASSWORD）")
     ap.add_argument("--term",    default=TERM,     help="学年学期，如 2025-2026-2")
     ap.add_argument("--week",    default=WEEK,     help="周次，留空=整学期")
     ap.add_argument("--kbjcmsid",default=KBJCMSID, help="节次时间模式 id，留空走默认")
@@ -945,14 +1120,39 @@ def main(description: str | None = None):
     ap.add_argument("--dump-menu", action="store_true", help="导出教务导航菜单链接至 scratch/menu_links.txt")
     ap.add_argument("--mode",    default="all",
                     choices=["schedule", "exam", "grade", "info", "all"],
-                    help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all")
+                    help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all（默认）")
     ap.add_argument("--out",     default="", help="结果输出 JSON 文件；留空只打印不存盘")
-    ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试")
+    ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试，并在出错时输出完整堆栈")
+    return ap
+
+
+def main(description: str | None = None, *, _cli_ctx: dict | None = None):
+    ap = _build_arg_parser(description=description)
     args = ap.parse_args()
+
+    secrets_sink = None
+    if _cli_ctx is not None:
+        _cli_ctx["parsed"] = True
+        _cli_ctx["debug"] = bool(args.debug)
+        _cli_ctx["pwd"] = args.pwd or ""
+        secrets_sink = _cli_ctx["secrets"]
+        if args.pwd:
+            secrets_sink.append(args.pwd)
+
+    out_path = _prepare_output_path(args.out)
+    _ensure_base_dependencies()
+
+    username, password = _resolve_credentials(args.user, args.pwd)
+    if secrets_sink is not None and password:
+        secrets_sink.append(password)
 
     # ---- 获取有效 Cookie 与共享会话 ----
     cookies, main_page_html, sess = _get_valid_session(
-        args.user, args.pwd, headless=args.headless, relogin=args.relogin
+        username,
+        password,
+        headless=args.headless,
+        relogin=args.relogin,
+        _secrets_sink=secrets_sink,
     )
     try:
         # 仅在 --term 留空或为 auto 时从教务系统解析当前学期
@@ -1023,12 +1223,115 @@ def main(description: str | None = None):
                 print("  ", " | ".join(str(v) for v in g.values() if v))
 
         # ---- 落盘 ----
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
+        if out_path is not None:
+            with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=2)
             print("\n[+] 已保存到 %s" % args.out)
     finally:
         _close_session(sess)
+
+
+def _parse_cli_fallback(args_list: list[str]) -> tuple[bool, str]:
+    """复用 _build_arg_parser 解析 --debug 与 --pwd，确保与 argparse 语义一致。"""
+    ap = _build_arg_parser(add_help=False, parser_cls=_SilentArgumentParser)
+    try:
+        ns, _ = ap.parse_known_args(args_list)
+        return bool(ns.debug), (ns.pwd or "")
+    except ValueError:
+        fallback_ap = _SilentArgumentParser(add_help=False)
+        fallback_ap.add_argument("--pwd", default="")
+        fallback_ap.add_argument("--debug", action="store_true")
+        try:
+            ns, _ = fallback_ap.parse_known_args(args_list)
+            return bool(ns.debug), (ns.pwd or "")
+        except ValueError:
+            return False, ""
+
+
+def _collect_secrets(
+    args_list: list[str] | None = None,
+    *,
+    extra_secrets=(),
+    parsed_pwd: str | None = None,
+) -> tuple[str, ...]:
+    """收集不应出现在错误输出中的敏感值（含已解析凭据、交互输入密码、环境变量与模块常量）。"""
+    candidates = [
+        os.environ.get("HUT_PASSWORD", ""),
+        PASSWORD or "",
+    ]
+    if parsed_pwd is not None:
+        if parsed_pwd:
+            candidates.append(parsed_pwd)
+    elif args_list:
+        _, fallback_pwd = _parse_cli_fallback(args_list)
+        if fallback_pwd:
+            candidates.append(fallback_pwd)
+    for secret in extra_secrets:
+        if secret:
+            candidates.append(str(secret))
+    unique = {val for val in candidates if val}
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def _sanitize_error_text(text: str, secrets: tuple[str, ...]) -> str:
+    """对错误摘要或堆栈文本中的敏感凭据做脱敏替换。"""
+    sanitized = text
+    for secret in secrets:
+        sanitized = sanitized.replace(secret, "***")
+    return sanitized
+
+
+def _call_main_with_ctx(cli_ctx: dict) -> None:
+    try:
+        sig = inspect.signature(main)
+        accepts_ctx = "_cli_ctx" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_ctx = False
+    if accepts_ctx:
+        main(_cli_ctx=cli_ctx)
+    else:
+        main()
+
+
+def _run_cli(argv: list[str] | None = None) -> None:
+    """顶层 CLI 入口：默认输出简洁错误摘要，仅在指定 --debug 时打印完整堆栈。"""
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    cli_ctx = {"parsed": False, "debug": False, "pwd": "", "secrets": []}
+    try:
+        if argv is None:
+            _call_main_with_ctx(cli_ctx)
+        else:
+            old_argv = sys.argv
+            sys.argv = [old_argv[0] if old_argv else "hut_schedule.py", *args_list]
+            try:
+                _call_main_with_ctx(cli_ctx)
+            finally:
+                sys.argv = old_argv
+    except KeyboardInterrupt:
+        sys.exit(1)
+    except Exception as exc:
+        if cli_ctx["parsed"]:
+            debug_enabled = bool(cli_ctx["debug"])
+            secrets = _collect_secrets(
+                extra_secrets=cli_ctx["secrets"],
+                parsed_pwd=cli_ctx["pwd"],
+            )
+        else:
+            debug_enabled, fallback_pwd = _parse_cli_fallback(args_list)
+            secrets = _collect_secrets(
+                extra_secrets=cli_ctx["secrets"],
+                parsed_pwd=fallback_pwd,
+            )
+        if debug_enabled:
+            tb_text = _sanitize_error_text(traceback.format_exc(), secrets)
+            print(tb_text, file=sys.stderr, end="")
+        else:
+            err_text = _sanitize_error_text(str(exc), secrets) or exc.__class__.__name__
+            print(f"[!] 运行失败 ({exc.__class__.__name__}): {err_text}", file=sys.stderr)
+            print("    如需查看完整堆栈信息，请添加 --debug 参数重试。", file=sys.stderr)
+        sys.exit(1)
 
 
 # ============================================================================
@@ -1037,6 +1340,7 @@ def main(description: str | None = None):
 
 _SHARED_FUNCTIONS = (
     _get_default_term,
+    _ensure_base_dependencies,
     save_cookies,
     load_cookies,
     _is_waf_challenge,
@@ -1046,6 +1350,10 @@ _SHARED_FUNCTIONS = (
     validate_cookies,
     _login_by_requests_with_html,
     login_by_requests,
+    _resolve_credentials,
+    _is_interactive_stdin,
+    _ensure_credentials,
+    _prepare_output_path,
     _get_valid_session,
     get_valid_cookies,
     _make_session,
@@ -1064,7 +1372,13 @@ _SHARED_FUNCTIONS = (
     fetch_exams,
     fetch_grades,
     dump_menu_links,
+    _build_arg_parser,
     main,
+    _parse_cli_fallback,
+    _collect_secrets,
+    _sanitize_error_text,
+    _call_main_with_ctx,
+    _run_cli,
 )
 
 
@@ -1084,17 +1398,26 @@ def _rebind_function(fn, namespace: dict):
     return bound
 
 
-def bind_entrypoint(namespace: dict, *, fallback_engine: str, cli_description: str):
+def bind_entrypoint(
+    namespace: dict,
+    *,
+    fallback_engine: str,
+    cli_description: str,
+    auto_install_deps: bool = False,
+):
     """向引擎入口模块注入共享符号，并将共享类与函数绑定到该模块自身的全局命名空间。"""
     namespace.update({
         "re": re,
         "sys": sys,
         "os": os,
         "json": json,
+        "getpass": getpass,
+        "inspect": inspect,
         "tempfile": tempfile,
         "time": time,
         "argparse": argparse,
         "math": math,
+        "traceback": traceback,
         "datetime": datetime,
         "timedelta": timedelta,
         "Path": Path,
@@ -1122,20 +1445,17 @@ def bind_entrypoint(namespace: dict, *, fallback_engine: str, cli_description: s
         "_NEXT": _NEXT,
         "_WEEK_SEGMENT_RE": _WEEK_SEGMENT_RE,
         "_TERM_RE": _TERM_RE,
+        "_MISSING_CREDENTIALS_MSG": _MISSING_CREDENTIALS_MSG,
+        "_EMPTY_INPUT_CREDENTIALS_MSG": _EMPTY_INPUT_CREDENTIALS_MSG,
+        "_SilentArgumentParser": _SilentArgumentParser,
+        "_build_waf_session_class": _build_waf_session_class,
         "BROWSER_ENGINE_NAME": fallback_engine,
         "CLI_DESCRIPTION": cli_description,
+        "AUTO_INSTALL_BASE_DEPS": auto_install_deps,
     })
 
-    bound_request = _rebind_function(WafSession.request, namespace)
-    namespace["WafSession"] = type(
-        "WafSession",
-        (requests.Session,),
-        {
-            "__doc__": WafSession.__doc__,
-            "__module__": namespace.get("__name__", __name__),
-            "request": bound_request,
-        },
-    )
+    waf_base = requests.Session if requests is not None else object
+    namespace["WafSession"] = _build_waf_session_class(waf_base, namespace)
 
     for fn in _SHARED_FUNCTIONS:
         namespace[fn.__name__] = _rebind_function(fn, namespace)
