@@ -4,10 +4,11 @@
 ==========================
 
 功能：
-  1. 个人课表 (--mode schedule)  —— 默认
+  1. 个人课表 (--mode schedule)
   2. 考试安排 (--mode exam)
   3. 课程成绩 (--mode grade)
   4. 学期信息 (--mode info)      —— 含开学日期推算
+  5. 全部数据 (--mode all)       —— 默认（课表+考试+成绩+学期信息）
 
 关键接口（抓包确认）：
   登录   : https://mycas.hut.edu.cn/cas/login  (CAS SPA)
@@ -25,11 +26,12 @@ Cookie 持久化：
   pip install requests beautifulsoup4 selenium webdriver-manager
 
 用法：
-  python hut_schedule.py                         # 课表（默认）
+  python hut_schedule.py                         # 全部（默认：课表+考试+成绩+学期信息，等同 --mode all）
+  python hut_schedule.py --mode schedule         # 个人课表
   python hut_schedule.py --mode exam             # 考试安排
   python hut_schedule.py --mode grade            # 课程成绩
   python hut_schedule.py --mode info             # 学期信息（含开学日期）
-  python hut_schedule.py --mode all              # 全部（课表+考试+成绩+学期信息）
+  python hut_schedule.py --mode all              # 全部（默认：课表+考试+成绩+学期信息）
   python hut_schedule.py --term 2025-2026-2 --out result.json
   python hut_schedule.py --relogin               # 强制重新登录，忽略缓存 Cookie
 """
@@ -38,15 +40,40 @@ import re
 import sys
 import os
 import json
+import getpass
 import tempfile
 import time
 import argparse
 import math
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import requests
-from bs4 import BeautifulSoup
+try:
+    import requests
+except ImportError:
+    requests = None
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
+
+
+def _ensure_base_dependencies_available():
+    """在参数解析后确认基础第三方依赖已安装。"""
+    missing = []
+    if requests is None:
+        missing.append("requests")
+    if BeautifulSoup is None:
+        missing.append("beautifulsoup4")
+    if missing:
+        print(
+            f"[!] 缺少基础运行依赖包: {', '.join(missing)}。"
+            "请先运行: pip install -r selenium/requirements.txt",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 # ----------------------------------------------------------------------------
 # 配置区
@@ -401,6 +428,82 @@ def login_by_requests(username, password) -> dict:
     return cookies
 
 
+_MISSING_CREDENTIALS_MSG = (
+    "[!] 缺少登录凭据（学号或密码为空），且当前终端不支持交互式输入。\n"
+    "    请通过以下任一方式提供凭据后重试：\n"
+    "      1. 命令行参数：--user <学号> --pwd <密码>\n"
+    "      2. 环境变量：设置 HUT_USERNAME 和 HUT_PASSWORD"
+)
+
+_EMPTY_INPUT_CREDENTIALS_MSG = (
+    "[!] 学号或密码不能为空，已取消登录。\n"
+    "    也可通过 --user/--pwd 参数或环境变量 HUT_USERNAME、HUT_PASSWORD 提供凭据。"
+)
+
+
+def _resolve_credentials(cli_user: str = "", cli_pwd: str = "") -> tuple[str, str]:
+    """按优先级解析凭据：命令行参数 > 环境变量 HUT_USERNAME/HUT_PASSWORD > 模块常量。"""
+    username = (
+        (cli_user or "").strip()
+        or os.environ.get("HUT_USERNAME", "").strip()
+        or (USERNAME or "").strip()
+    )
+    password = (
+        (cli_pwd or "")
+        or os.environ.get("HUT_PASSWORD", "")
+        or (PASSWORD or "")
+    )
+    return username, password
+
+
+def _is_interactive_stdin() -> bool:
+    """判断标准输入是否连接到交互式终端。"""
+    try:
+        return bool(sys.stdin and sys.stdin.isatty())
+    except Exception:
+        return False
+
+
+def _ensure_credentials(username: str, password: str) -> tuple[str, str]:
+    """在需要执行登录前确保学号与密码非空；交互终端下提示输入，非交互下立即报错退出。"""
+    username, password = _resolve_credentials(username, password)
+    if username and password:
+        return username, password
+
+    if _is_interactive_stdin():
+        try:
+            if not username:
+                username = input("请输入学号/账号: ").strip()
+            if not password:
+                password = getpass.getpass("请输入统一身份认证密码: ")
+        except EOFError:
+            print(_MISSING_CREDENTIALS_MSG, file=sys.stderr)
+            sys.exit(2)
+        if not username or not password:
+            print(_EMPTY_INPUT_CREDENTIALS_MSG, file=sys.stderr)
+            sys.exit(2)
+        return username, password
+
+    print(_MISSING_CREDENTIALS_MSG, file=sys.stderr)
+    sys.exit(2)
+
+
+def _prepare_output_path(out_arg: str) -> Path | None:
+    """在登录前校验 --out 输出路径：拒绝目录路径，并自动创建缺失的父目录。"""
+    if not out_arg:
+        return None
+    out_path = Path(out_arg)
+    if out_arg.endswith(("/", "\\")) or out_path.is_dir():
+        print(f"[!] --out 参数不能是目录路径，请指定输出文件路径: {out_arg}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[!] 无法创建输出目录 {out_path.parent}: {e}", file=sys.stderr)
+        sys.exit(2)
+    return out_path
+
+
 def _get_valid_session(username, password, headless=False, relogin=False):
     """返回 (有效 Cookie 字典, 可复用的主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
     if not relogin:
@@ -414,6 +517,8 @@ def _get_valid_session(username, password, headless=False, relogin=False):
                 return cached, main_html, sess
             _close_session(sess)
             print("[!] 缓存 Cookie 已失效，重新登录。")
+
+    username, password = _ensure_credentials(username, password)
 
     # 优先使用 requests 登录
     try:
@@ -439,21 +544,27 @@ def get_valid_cookies(username, password, headless=False, relogin=False) -> dict
 
 
 
-class WafSession(requests.Session):
-    """自定义 Session 类，自动拦截并重试 WAF 浏览器 Cookie 验证页。"""
-    def request(self, method, url, *args, **kwargs):
-        max_retries = 3
-        for i in range(max_retries):
-            r = super().request(method, url, *args, **kwargs)
-            r.encoding = r.apparent_encoding or "utf-8"
-            if _is_waf_challenge(r.text):
-                print(f"[*] 检测到 WAF 验证防护，正在尝试第 {i+1} 次自动绕过重试: {url}")
-                time.sleep(1.2)
-                continue
+def _build_waf_session_class(base_cls):
+    class WafSession(base_cls):
+        """自定义 Session 类，自动拦截并重试 WAF 浏览器 Cookie 验证页。"""
+        def request(self, method, url, *args, **kwargs):
+            max_retries = 3
+            for i in range(max_retries):
+                r = super().request(method, url, *args, **kwargs)
+                r.encoding = r.apparent_encoding or "utf-8"
+                if _is_waf_challenge(r.text):
+                    print(f"[*] 检测到 WAF 验证防护，正在尝试第 {i+1} 次自动绕过重试: {url}")
+                    time.sleep(1.2)
+                    continue
+                return r
             return r
-        return r
+    return WafSession
 
-def _make_session(cookies: dict) -> requests.Session:
+
+WafSession = _build_waf_session_class(requests.Session if requests is not None else object)
+
+
+def _make_session(cookies: dict) -> "WafSession":
     """构造带 Cookie 的 requests Session。"""
     sess = WafSession()
     sess.headers.update({
@@ -1059,8 +1170,8 @@ def dump_menu_links(cookies: dict, session=None):
 
 def main():
     ap = argparse.ArgumentParser(description="湖南工业大学教务爬虫")
-    ap.add_argument("--user",    default=USERNAME, help="学号")
-    ap.add_argument("--pwd",     default=PASSWORD, help="统一身份认证密码")
+    ap.add_argument("--user",    default="",       help="学号（也支持环境变量 HUT_USERNAME）")
+    ap.add_argument("--pwd",     default="",       help="统一身份认证密码（也支持环境变量 HUT_PASSWORD）")
     ap.add_argument("--term",    default=TERM,     help="学年学期，如 2025-2026-2")
     ap.add_argument("--week",    default=WEEK,     help="周次，留空=整学期")
     ap.add_argument("--kbjcmsid",default=KBJCMSID, help="节次时间模式 id，留空走默认")
@@ -1069,14 +1180,19 @@ def main():
     ap.add_argument("--dump-menu", action="store_true", help="导出教务导航菜单链接至 scratch/menu_links.txt")
     ap.add_argument("--mode",    default="all",
                     choices=["schedule", "exam", "grade", "info", "all"],
-                    help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all")
+                    help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all（默认）")
     ap.add_argument("--out",     default="", help="结果输出 JSON 文件；留空只打印不存盘")
-    ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试")
+    ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试，并在出错时输出完整堆栈")
     args = ap.parse_args()
+
+    out_path = _prepare_output_path(args.out)
+    _ensure_base_dependencies_available()
+
+    username, password = _resolve_credentials(args.user, args.pwd)
 
     # ---- 获取有效 Cookie 与共享会话 ----
     cookies, main_page_html, sess = _get_valid_session(
-        args.user, args.pwd, headless=args.headless, relogin=args.relogin
+        username, password, headless=args.headless, relogin=args.relogin
     )
     try:
         # 仅在 --term 留空或为 auto 时从教务系统解析当前学期
@@ -1147,16 +1263,64 @@ def main():
                 print("  ", " | ".join(str(v) for v in g.values() if v))
 
         # ---- 落盘 ----
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
+        if out_path is not None:
+            with open(out_path, "w", encoding="utf-8") as f:
                 json.dump(result, f, ensure_ascii=False, indent=2)
             print("\n[+] 已保存到 %s" % args.out)
     finally:
         _close_session(sess)
 
 
-if __name__ == "__main__":
+def _collect_secrets(args_list: list[str]) -> tuple[str, ...]:
+    """收集不应出现在错误输出中的敏感值（密码与环境变量密钥）。"""
+    candidates = [
+        os.environ.get("HUT_PASSWORD", ""),
+        PASSWORD or "",
+    ]
+    for idx, arg in enumerate(args_list):
+        if arg == "--pwd" and idx + 1 < len(args_list):
+            candidates.append(args_list[idx + 1])
+        elif arg.startswith("--pwd="):
+            candidates.append(arg.split("=", 1)[1])
+    unique = {val for val in candidates if val}
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def _sanitize_error_text(text: str, secrets: tuple[str, ...]) -> str:
+    """对错误摘要或堆栈文本中的敏感凭据做脱敏替换。"""
+    sanitized = text
+    for secret in secrets:
+        sanitized = sanitized.replace(secret, "***")
+    return sanitized
+
+
+def _run_cli(argv: list[str] | None = None) -> None:
+    """顶层 CLI 入口：默认输出简洁错误摘要，仅在指定 --debug 时打印完整堆栈。"""
+    args_list = sys.argv[1:] if argv is None else list(argv)
+    debug_enabled = "--debug" in args_list
     try:
-        main()
+        if argv is None:
+            main()
+        else:
+            old_argv = sys.argv
+            sys.argv = [old_argv[0] if old_argv else "hut_schedule.py", *args_list]
+            try:
+                main()
+            finally:
+                sys.argv = old_argv
     except KeyboardInterrupt:
         sys.exit(1)
+    except Exception as exc:
+        secrets = _collect_secrets(args_list)
+        if debug_enabled:
+            tb_text = _sanitize_error_text(traceback.format_exc(), secrets)
+            print(tb_text, file=sys.stderr, end="")
+        else:
+            err_text = _sanitize_error_text(str(exc), secrets) or exc.__class__.__name__
+            print(f"[!] 运行失败 ({exc.__class__.__name__}): {err_text}", file=sys.stderr)
+            print("    如需查看完整堆栈信息，请添加 --debug 参数重试。", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    _run_cli()
