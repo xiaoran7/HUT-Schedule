@@ -4,7 +4,9 @@ backwards-compatible public APIs, and output parity in both
 playwright/hut_schedule.py and selenium/hut_schedule.py.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -840,6 +842,137 @@ class PaginationIntegrityTests(unittest.TestCase):
                         )
                     self.assertFalse(out_file.exists())
                     self.assertEqual(len(transport.sessions), 1)
+                    self.assertEqual(len(transport.closed_sessions), 1)
+
+    def test_error_messages_and_default_logs_never_leak_sensitive_data(self):
+        grade_record = {
+            "xnxqid": "2025-2026-2",
+            "kch": "SEC_COURSE_001",
+            "kc_mc": "SENSITIVE_GRADE_COURSE_NAME",
+            "zcjstr": "SENSITIVE_SCORE_98_5",
+            "jd": "SENSITIVE_GPA_4_8",
+        }
+        exam_record = {
+            "kch": "SEC_EXAM_001",
+            "kskcmc": "SENSITIVE_EXAM_COURSE_NAME",
+            "js_mc": "SENSITIVE_ROOM_305",
+            "zwh": "SENSITIVE_SEAT_42",
+            "zkzh": "SENSITIVE_ZKZH_20259999",
+        }
+        sensitive_tokens = [
+            "SEC_COURSE_001",
+            "SENSITIVE_GRADE_COURSE_NAME",
+            "SENSITIVE_SCORE_98_5",
+            "SENSITIVE_GPA_4_8",
+            "SEC_EXAM_001",
+            "SENSITIVE_EXAM_COURSE_NAME",
+            "SENSITIVE_ROOM_305",
+            "SENSITIVE_SEAT_42",
+            "SENSITIVE_ZKZH_20259999",
+            "SENSITIVE_MSG_LEAK",
+            "SENSITIVE_COUNT_LEAK",
+        ]
+
+        cases = [
+            (
+                "page1_business_error_with_grade_data",
+                {"code": 500, "msg": "SENSITIVE_MSG_LEAK", "count": 1, "data": [grade_record]},
+                1,
+                ["第 1 页", "HTTP=200", "code=500", "code"],
+            ),
+            (
+                "page1_non_list_data_with_exam_dict",
+                {"code": 0, "count": 1, "data": exam_record},
+                1,
+                ["第 1 页", "HTTP=200", "code=0", "data"],
+            ),
+            (
+                "page1_missing_count_with_grade_data",
+                {"code": 0, "data": [grade_record]},
+                1,
+                ["第 1 页", "HTTP=200", "code=0", "count"],
+            ),
+            (
+                "page1_invalid_count_with_exam_data",
+                {"code": 0, "count": "SENSITIVE_COUNT_LEAK", "data": [exam_record]},
+                1,
+                ["第 1 页", "HTTP=200", "code=0", "count"],
+            ),
+            (
+                "page2_business_error_with_exam_data",
+                {"code": 403, "msg": "SENSITIVE_MSG_LEAK", "count": 21, "data": [exam_record]},
+                2,
+                ["第 2 页", "HTTP=200", "code=403", "code"],
+            ),
+        ]
+
+        url = "http://jwxt.hut.edu.cn/jsxsd/kscj/cjcx_list"
+        page1_valid_items = self._build_items(20)
+
+        for case_name, failing_payload, fail_page, expected_substrings in cases:
+            for label, script_path in SCRIPTS:
+                with self.subTest(case=case_name, crawler=label):
+                    mod = _load_crawler(script_path, f"no_leak_{case_name}_{label}")
+
+                    def _handler(page_num, req_url, _params, fp=fail_page, fp_payload=failing_payload):
+                        if page_num == fp:
+                            return _make_response(req_url, json.dumps(fp_payload), status_code=200)
+                        return _make_response(
+                            req_url,
+                            json.dumps({"code": 0, "count": 21, "data": page1_valid_items}),
+                            status_code=200,
+                        )
+
+                    sess = _PagedFakeSession(_handler)
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(stdout_buf),
+                        contextlib.redirect_stderr(stderr_buf),
+                        self.assertRaises(RuntimeError) as ctx,
+                    ):
+                        mod._fetch_all_pages(sess, url, {"kksj": "2025-2026-2"}, debug=False)
+
+                    err_msg = str(ctx.exception)
+                    combined_logs = stdout_buf.getvalue() + "\n" + stderr_buf.getvalue()
+
+                    for expected in expected_substrings:
+                        self.assertIn(expected, err_msg)
+                    for token in sensitive_tokens:
+                        self.assertNotIn(token, err_msg)
+                        self.assertNotIn(token, combined_logs)
+
+        # Also verify end-to-end fetch_exams and fetch_grades with debug=False
+        for label, script_path in SCRIPTS:
+            for target_name, endpoint, fn_name, payload in [
+                ("fetch_exams_missing_count", "/xsks/xsksap_list", "fetch_exams", {"code": 0, "data": [exam_record]}),
+                ("fetch_grades_biz_error", "/kscj/cjcx_list", "fetch_grades", {"code": 500, "msg": "SENSITIVE_MSG_LEAK", "data": [grade_record]}),
+            ]:
+                with self.subTest(crawler=label, target=target_name):
+                    mod = _load_crawler(script_path, f"e2e_no_leak_{target_name}_{label}")
+                    transport = MockTransport(
+                        overrides={
+                            endpoint: lambda req_url, _p, _d, p=payload: _make_response(
+                                req_url, json.dumps(p), status_code=200
+                            )
+                        }
+                    )
+                    stdout_buf = io.StringIO()
+                    stderr_buf = io.StringIO()
+                    with (
+                        mock.patch.object(mod, "WafSession", transport.build_session_class(mod.WafSession)),
+                        mock.patch.object(requests.Session, "request", transport.make_session_request_stub()),
+                        contextlib.redirect_stdout(stdout_buf),
+                        contextlib.redirect_stderr(stderr_buf),
+                        self.assertRaises(RuntimeError) as ctx,
+                    ):
+                        getattr(mod, fn_name)({"JSESSIONID": "ok"}, "2025-2026-2", debug=False)
+
+                    err_msg = str(ctx.exception)
+                    combined_logs = stdout_buf.getvalue() + "\n" + stderr_buf.getvalue()
+                    for token in sensitive_tokens:
+                        self.assertNotIn(token, err_msg)
+                        self.assertNotIn(token, combined_logs)
                     self.assertEqual(len(transport.closed_sessions), 1)
 
 

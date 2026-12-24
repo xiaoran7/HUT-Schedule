@@ -742,41 +742,68 @@ def _parse_and_validate_page_response(resp, page: int) -> dict:
     try:
         js = resp.json()
     except Exception as exc:
-        raise RuntimeError(f"第 {page} 页响应 JSON 解析失败: {exc}") from exc
+        status_part = f"，状态码: {status_code}" if status_code is not None else ""
+        raise RuntimeError(f"第 {page} 页响应 JSON 解析失败{status_part}: {type(exc).__name__}") from exc
 
     if not isinstance(js, dict):
-        raise RuntimeError(f"第 {page} 页接口响应格式异常（非 JSON 对象）: {type(js).__name__}")
+        status_part = f"，状态码: {status_code}" if status_code is not None else ""
+        raise RuntimeError(f"第 {page} 页接口响应格式异常（非 JSON 对象）{status_part}: {type(js).__name__}")
 
     code = js.get("code")
     data = js.get("data")
-    if isinstance(code, bool) or code != 0 or not isinstance(data, list):
-        msg = js.get("msg") or js.get("message") or ""
-        summary = f"code={code!r}, msg={msg!r}" if msg else f"code={code!r}"
-        raise RuntimeError(f"第 {page} 页接口业务状态异常 ({summary}): {js}")
+    invalid_fields = []
+    if isinstance(code, bool) or code != 0:
+        invalid_fields.append("code")
+    if not isinstance(data, list):
+        invalid_fields.append("data")
+    if invalid_fields:
+        status_part = f"HTTP={status_code}, " if status_code is not None else ""
+        code_summary = (
+            repr(code) if isinstance(code, (int, float, str, bool)) or code is None else type(code).__name__
+        )
+        raise RuntimeError(
+            f"第 {page} 页接口业务状态异常 ({status_part}code={code_summary}, 出错字段: {', '.join(invalid_fields)})"
+        )
 
     return js
 
 
-def _parse_total_count(js: dict) -> int:
+def _parse_total_count(js: dict, page: int = 1, status_code=None) -> int:
     """严格解析分页接口返回的 count 字段，缺失或非合法非负整数时抛出 RuntimeError。"""
+    status_part = f"HTTP={status_code}, " if status_code is not None else ""
+    code = js.get("code")
+    code_summary = (
+        repr(code) if isinstance(code, (int, float, str, bool)) or code is None else type(code).__name__
+    )
+
     if "count" not in js:
-        raise RuntimeError(f"第 1 页接口响应缺少总条数字段 count: {js}")
+        raise RuntimeError(
+            f"第 {page} 页接口响应缺少总条数字段 ({status_part}code={code_summary}, 出错字段: count)"
+        )
 
     raw_count = js["count"]
     if isinstance(raw_count, bool):
-        raise RuntimeError(f"第 1 页接口总条数字段 count 非法: {raw_count!r}")
+        raise RuntimeError(
+            f"第 {page} 页接口总条数字段非法 ({status_part}code={code_summary}, 出错字段: count, 类型: bool)"
+        )
     if isinstance(raw_count, int):
         total_count = raw_count
     elif isinstance(raw_count, str):
         try:
             total_count = int(raw_count.strip())
         except ValueError as exc:
-            raise RuntimeError(f"第 1 页接口总条数字段 count 非合法整数: {raw_count!r}") from exc
+            raise RuntimeError(
+                f"第 {page} 页接口总条数字段非合法整数 ({status_part}code={code_summary}, 出错字段: count)"
+            ) from exc
     else:
-        raise RuntimeError(f"第 1 页接口总条数字段 count 非合法整数: {raw_count!r}")
+        raise RuntimeError(
+            f"第 {page} 页接口总条数字段非合法整数 ({status_part}code={code_summary}, 出错字段: count, 类型: {type(raw_count).__name__})"
+        )
 
     if total_count < 0:
-        raise RuntimeError(f"第 1 页接口总条数字段 count 不能为负数: {total_count}")
+        raise RuntimeError(
+            f"第 {page} 页接口总条数字段不能为负数 ({status_part}code={code_summary}, 出错字段: count)"
+        )
     return total_count
 
 
@@ -813,7 +840,7 @@ def _fetch_all_pages(sess, url: str, base_payload: dict, method: str = "GET", de
 
     js = _parse_and_validate_page_response(r, page=1)
     data_list = js["data"]
-    total_count = _parse_total_count(js)
+    total_count = _parse_total_count(js, page=1, status_code=getattr(r, "status_code", None))
     all_items.extend(data_list)
 
     print(f"[+] 第 1 页获取成功，返回 {len(data_list)} 条，总共 {total_count} 条记录")
