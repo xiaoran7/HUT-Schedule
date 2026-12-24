@@ -540,9 +540,15 @@ def _is_interactive_stdin() -> bool:
         return False
 
 
-def _ensure_credentials(username: str, password: str) -> tuple[str, str]:
+def _ensure_credentials(
+    username: str,
+    password: str,
+    secret_sink: list[str] | None = None,
+) -> tuple[str, str]:
     """在需要执行登录前确保学号与密码非空；交互终端下提示输入，非交互下立即报错退出。"""
     username, password = _resolve_credentials(username, password)
+    if secret_sink is not None and password:
+        secret_sink.append(password)
     if username and password:
         return username, password
 
@@ -552,6 +558,8 @@ def _ensure_credentials(username: str, password: str) -> tuple[str, str]:
                 username = input("请输入学号/账号: ").strip()
             if not password:
                 password = getpass.getpass("请输入统一身份认证密码: ")
+                if secret_sink is not None and password:
+                    secret_sink.append(password)
         except EOFError:
             print(_MISSING_CREDENTIALS_MSG, file=sys.stderr)
             sys.exit(2)
@@ -580,7 +588,7 @@ def _prepare_output_path(out_arg: str) -> Path | None:
     return out_path
 
 
-def _get_valid_session(username, password, headless=False, relogin=False):
+def _get_valid_session(username, password, headless=False, relogin=False, secret_sink=None):
     """返回 (有效 Cookie 字典, 可复用的主页 HTML 或 None, 共享 WafSession)；优先读缓存，失效则重新登录。"""
     if not relogin:
         cached = load_cookies()
@@ -594,7 +602,7 @@ def _get_valid_session(username, password, headless=False, relogin=False):
             _close_session(sess)
             print("[!] 缓存 Cookie 已失效，重新登录。")
 
-    username, password = _ensure_credentials(username, password)
+    username, password = _ensure_credentials(username, password, secret_sink=secret_sink)
 
     # 优先使用 requests 登录
     try:
@@ -604,7 +612,9 @@ def _get_valid_session(username, password, headless=False, relogin=False):
         save_cookies(cookies)
         return cookies, main_html, _make_session(cookies)
     except Exception as e:
-        print(f"[!] requests 登录失败: {e}。将使用 Playwright 兜底登录 ...")
+        secrets = _collect_secrets(extra_secrets=[password, *(secret_sink or ())])
+        err_msg = _sanitize_error_text(str(e), secrets)
+        print(f"[!] requests 登录失败: {err_msg}。将使用 Playwright 兜底登录 ...")
 
     cookies = login_and_get_cookies(username, password, headless=headless)
     return cookies, None, _make_session(cookies)
@@ -1244,7 +1254,7 @@ def dump_menu_links(cookies: dict, session=None):
 # 八、主入口
 # ============================================================================
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="湖南工业大学教务爬虫 (Playwright 版)")
     ap.add_argument("--user",    default="",       help="学号（也支持环境变量 HUT_USERNAME）")
     ap.add_argument("--pwd",     default="",       help="统一身份认证密码（也支持环境变量 HUT_PASSWORD）")
@@ -1259,16 +1269,27 @@ def main():
                     help="抓取模式：schedule(课表) / exam(考试) / grade(成绩) / info(学期信息) / all（默认）")
     ap.add_argument("--out",     default="", help="结果输出 JSON 文件；留空只打印不存盘")
     ap.add_argument("--debug",   action="store_true", help="保存分页接口第一页原始响应到 scratch/ 供调试，并在出错时输出完整堆栈")
-    args = ap.parse_args()
+    return ap
+
+
+def main(args: argparse.Namespace | None = None, secret_sink: list[str] | None = None):
+    if args is None:
+        args = _build_arg_parser().parse_args()
 
     out_path = _prepare_output_path(args.out)
     _ensure_base_dependencies_loaded()
 
     username, password = _resolve_credentials(args.user, args.pwd)
+    if secret_sink is not None and password:
+        secret_sink.append(password)
 
     # ---- 获取有效 Cookie 与共享会话 ----
     cookies, main_page_html, sess = _get_valid_session(
-        username, password, headless=args.headless, relogin=args.relogin
+        username,
+        password,
+        headless=args.headless,
+        relogin=args.relogin,
+        secret_sink=secret_sink,
     )
     try:
         # 仅在 --term 留空或为 auto 时从教务系统解析当前学期
@@ -1347,17 +1368,17 @@ def main():
         _close_session(sess)
 
 
-def _collect_secrets(args_list: list[str]) -> tuple[str, ...]:
-    """收集不应出现在错误输出中的敏感值（密码与环境变量密钥）。"""
+def _collect_secrets(
+    cli_pwd: str = "",
+    extra_secrets: list[str] | tuple[str, ...] = (),
+) -> tuple[str, ...]:
+    """收集不应出现在错误输出中的敏感值（已解析密码、交互输入密码与环境变量密钥）。"""
     candidates = [
+        cli_pwd or "",
         os.environ.get("HUT_PASSWORD", ""),
         PASSWORD or "",
+        *extra_secrets,
     ]
-    for idx, arg in enumerate(args_list):
-        if arg == "--pwd" and idx + 1 < len(args_list):
-            candidates.append(args_list[idx + 1])
-        elif arg.startswith("--pwd="):
-            candidates.append(arg.split("=", 1)[1])
     unique = {val for val in candidates if val}
     return tuple(sorted(unique, key=len, reverse=True))
 
@@ -1373,22 +1394,17 @@ def _sanitize_error_text(text: str, secrets: tuple[str, ...]) -> str:
 def _run_cli(argv: list[str] | None = None) -> None:
     """顶层 CLI 入口：默认输出简洁错误摘要，仅在指定 --debug 时打印完整堆栈。"""
     args_list = sys.argv[1:] if argv is None else list(argv)
-    debug_enabled = "--debug" in args_list
+    args = _build_arg_parser().parse_args(args_list)
+    runtime_secrets: list[str] = []
+    if args.pwd:
+        runtime_secrets.append(args.pwd)
     try:
-        if argv is None:
-            main()
-        else:
-            old_argv = sys.argv
-            sys.argv = [old_argv[0] if old_argv else "hut_schedule.py", *args_list]
-            try:
-                main()
-            finally:
-                sys.argv = old_argv
+        main(args=args, secret_sink=runtime_secrets)
     except KeyboardInterrupt:
         sys.exit(1)
     except Exception as exc:
-        secrets = _collect_secrets(args_list)
-        if debug_enabled:
+        secrets = _collect_secrets(cli_pwd=args.pwd, extra_secrets=runtime_secrets)
+        if args.debug:
             tb_text = _sanitize_error_text(traceback.format_exc(), secrets)
             print(tb_text, file=sys.stderr, end="")
         else:
