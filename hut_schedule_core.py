@@ -648,6 +648,26 @@ def _parse_detail(text):
     }
 
 
+def _match_section(label: str, section_idx: int) -> dict:
+    """根据首列大节标签匹配 SECTIONS；优先按中文/阿拉伯数字编号映射，仅无编号标签按行序回退。"""
+    for sec in SECTIONS:
+        if sec["name"] in label:
+            return sec
+    m_num = re.search(r"第\s*(\d+)\s*大节", label)
+    if m_num:
+        num = int(m_num.group(1))
+        if 1 <= num <= len(SECTIONS):
+            return SECTIONS[num - 1]
+        return {"name": "", "jc": "", "time": ""}
+    m_cn = re.search(r"第\s*([一二三四五六七八九十]+)\s*大节", label)
+    if m_cn:
+        num = _CN_NUM.get(m_cn.group(1))
+        if num is not None and 1 <= num <= len(SECTIONS):
+            return SECTIONS[num - 1]
+        return {"name": "", "jc": "", "time": ""}
+    return SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
+
+
 def parse_schedule(html):
     soup  = BeautifulSoup(html, "html.parser")
     table = soup.select_one("table.qz-weeklyTable")
@@ -661,9 +681,7 @@ def parse_schedule(html):
             label = tds[0].get_text(strip=True)
             if "大节" not in label:
                 continue
-            sec = next((s for s in SECTIONS if s["name"] in label), None)
-            if sec is None:
-                sec = SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
+            sec = _match_section(label, section_idx)
             for col, td in enumerate(tds[1:8]):
                 for li in td.select("li.courselists-item"):
                     title_el  = li.select_one(".qz-hasCourse-title")
@@ -1370,6 +1388,7 @@ _SHARED_FUNCTIONS = (
     _field,
     _parse_weeks,
     _parse_detail,
+    _match_section,
     parse_schedule,
     _section_sort_key,
     _resolve_debug_html_path,
