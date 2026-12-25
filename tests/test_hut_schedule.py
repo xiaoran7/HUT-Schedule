@@ -820,6 +820,120 @@ class HutScheduleRegressionTests(unittest.TestCase):
 
         self.assertEqual(serialized["playwright"], serialized["selenium"])
 
+    def test_parse_parenthesized_weeks_and_fullwidth_periods(self):
+        cases = [
+            ("1-16(周)[1-2节]", "1-16", "1-2"),
+            ("1-16（周）[1-2节]", "1-16", "1-2"),
+            ("1-8,10-16(周)[1-2节]", "1-8,10-16", "1-2"),
+            ("1-15(单周),16(周)[1-2节]", "1-15(单),16", "1-2"),
+            ("1-16周［1-2节］", "1-16", "1-2"),
+            ("1-16周［1-4节］", "1-16", "1-4"),
+            ("1-16周［1，2，3节］", "1-16", "1,2,3"),
+        ]
+        for label, script_path in SCRIPTS:
+            mod = _load_crawler(script_path, f"paren_weeks_fullwidth_{label}")
+            for raw_time, expected_weeks, expected_jc in cases:
+                with self.subTest(crawler=label, raw=raw_time):
+                    self.assertEqual(mod._parse_weeks(raw_time), expected_weeks)
+                    detail = mod._parse_detail(f"老师：张教授 时间：{raw_time} 地点：崇德楼201")
+                    self.assertEqual(detail["周次"], expected_weeks)
+                    self.assertEqual(detail["节次"], expected_jc)
+            with self.subTest(crawler=label, raw="1-16()[1-2节]"):
+                self.assertEqual(mod._parse_weeks("1-16()[1-2节]"), "")
+
+    def test_parenthesized_weeks_and_fullwidth_periods_export_parity(self):
+        html = """<!DOCTYPE html>
+<html><body>
+<select id="xnxq01id">
+  <option value="2025-2026-2" selected="selected">2025-2026-2</option>
+</select>
+<table class="qz-weeklyTable">
+  <tr>
+    <td>第一大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">高等数学A</div>
+          <p class="qz-hasCourse-detaillists">老师：张教授 时间：1-16(周)[1-2节] 地点：崇德楼201</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">线性代数</div>
+          <p class="qz-hasCourse-detaillists">老师：李教授 时间：1-16（周）[1-2节] 地点：崇德楼202</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">工程制图实验</div>
+          <p class="qz-hasCourse-detaillists">老师：王老师 时间：1-16周［1-4节］ 地点：实验楼101</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">数据结构</div>
+          <p class="qz-hasCourse-detaillists">老师：赵教授 时间：1-8,10-16(周)[1-2节] 地点：信息楼301</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学物理实验</div>
+          <p class="qz-hasCourse-detaillists">老师：孙老师 时间：1-15(单周),16(周)[1-2节] 地点：实验楼302</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学英语</div>
+          <p class="qz-hasCourse-detaillists">老师：周老师 时间：1-16周［1-2节］ 地点：明德楼201</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">金工实习</div>
+          <p class="qz-hasCourse-detaillists">老师：吴老师 时间：1-16周［1，2，3节］ 地点：工程中心102</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td>
+  </tr>
+</table>
+</body></html>"""
+
+        expected = [
+            ("线性代数", 1, "1-16", "1-2"),
+            ("高等数学A", 1, "1-16", "1-2"),
+            ("工程制图实验", 1, "1-16", "1-4"),
+            ("大学物理实验", 2, "1-15(单),16", "1-2"),
+            ("数据结构", 2, "1-8,10-16", "1-2"),
+            ("大学英语", 3, "1-16", "1-2"),
+            ("金工实习", 3, "1-16", "1,2,3"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            outputs = {}
+            for idx, (label, script_path) in enumerate(SCRIPTS):
+                with self.subTest(crawler=label):
+                    mod = _load_crawler(script_path, f"paren_fullwidth_export_{idx}")
+                    sub = tmp_path / label
+                    sub.mkdir()
+                    _setup_cached_session(mod, sub)
+                    out_file = sub / "schedule.json"
+                    transport = MockTransport(overrides={"/xskb/xskb_list.do": html})
+
+                    _run_main(
+                        mod,
+                        ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)],
+                        sub,
+                        transport,
+                    )
+
+                    outputs[label] = out_file.read_bytes()
+                    payload = json.loads(outputs[label].decode("utf-8"))
+                    actual = [
+                        (c["课程名"], c["星期序号"], c["周次"], c["节次"])
+                        for c in payload["课程"]
+                    ]
+                    self.assertEqual(actual, expected)
+
+            self.assertEqual(outputs["playwright"], outputs["selenium"])
+
 
 class _PagedFakeSession:
     """Offline session double for testing _fetch_all_pages across page scenarios."""
