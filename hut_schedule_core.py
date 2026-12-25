@@ -655,10 +655,15 @@ def parse_schedule(html):
     if table:
         section_idx = 0
         for tr in table.find_all("tr"):
-            if "大节" not in tr.get_text(strip=True):
-                continue
             tds = tr.find_all("td")
-            sec = SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
+            if len(tds) < 2:
+                continue
+            label = tds[0].get_text(strip=True)
+            if "大节" not in label:
+                continue
+            sec = next((s for s in SECTIONS if s["name"] in label), None)
+            if sec is None:
+                sec = SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
             for col, td in enumerate(tds[1:8]):
                 for li in td.select("li.courselists-item"):
                     title_el  = li.select_one(".qz-hasCourse-title")
