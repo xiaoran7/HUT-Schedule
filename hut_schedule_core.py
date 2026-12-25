@@ -611,8 +611,9 @@ _WEEK_SEGMENT_RE = re.compile(
     r"(?P<nums>\d+(?:[-,]\d+)*)"
     r"(?:"
     r"周(?:\((?P<p1>[单双])周?\)|(?P<p2>[单双]))?"
-    r"|\((?P<p3>[单双])周?\)"
-    r"|(?P<p4>[单双])周"
+    r"|\((?P<p3>[单双])?周\)"
+    r"|\((?P<p4>[单双])\)"
+    r"|(?P<p5>[单双])周"
     r")"
 )
 
@@ -626,7 +627,7 @@ def _parse_weeks(time_str):
     segments = []
     for m in _WEEK_SEGMENT_RE.finditer(cleaned):
         nums = m.group("nums")
-        parity = m.group("p1") or m.group("p2") or m.group("p3") or m.group("p4")
+        parity = m.group("p1") or m.group("p2") or m.group("p3") or m.group("p4") or m.group("p5")
         segments.append(f"{nums}({parity})" if parity else nums)
     return ",".join(segments)
 
@@ -636,7 +637,8 @@ def _parse_detail(text):
     teacher  = _field(text, "老师")
     time_str = _field(text, "时间")
     weeks = _parse_weeks(time_str)
-    jc    = (re.search(r"\[([\d,\-]+)节\]", time_str) or [None, ""])[1] if time_str else ""
+    jc_match = re.search(r"[\[［]([\d,\-，]+)节[\]］]", time_str) if time_str else None
+    jc    = jc_match.group(1).replace("，", ",") if jc_match else ""
     place = _field(text, "地点")
     return {
         "教师": teacher, "周次": weeks, "节次": jc, "地点": place,
@@ -648,6 +650,26 @@ def _parse_detail(text):
     }
 
 
+def _match_section(label: str, section_idx: int) -> dict:
+    """根据首列大节标签匹配 SECTIONS；优先按中文/阿拉伯数字编号映射，仅无编号标签按行序回退。"""
+    for sec in SECTIONS:
+        if sec["name"] in label:
+            return sec
+    m_num = re.search(r"第\s*(\d+)\s*大节", label)
+    if m_num:
+        num = int(m_num.group(1))
+        if 1 <= num <= len(SECTIONS):
+            return SECTIONS[num - 1]
+        return {"name": "", "jc": "", "time": ""}
+    m_cn = re.search(r"第\s*([一二三四五六七八九十]+)\s*大节", label)
+    if m_cn:
+        num = _CN_NUM.get(m_cn.group(1))
+        if num is not None and 1 <= num <= len(SECTIONS):
+            return SECTIONS[num - 1]
+        return {"name": "", "jc": "", "time": ""}
+    return SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
+
+
 def parse_schedule(html):
     soup  = BeautifulSoup(html, "html.parser")
     table = soup.select_one("table.qz-weeklyTable")
@@ -655,10 +677,13 @@ def parse_schedule(html):
     if table:
         section_idx = 0
         for tr in table.find_all("tr"):
-            if "大节" not in tr.get_text(strip=True):
-                continue
             tds = tr.find_all("td")
-            sec = SECTIONS[section_idx] if section_idx < len(SECTIONS) else {"name": "", "jc": "", "time": ""}
+            if len(tds) < 2:
+                continue
+            label = tds[0].get_text(strip=True)
+            if "大节" not in label:
+                continue
+            sec = _match_section(label, section_idx)
             for col, td in enumerate(tds[1:8]):
                 for li in td.select("li.courselists-item"):
                     title_el  = li.select_one(".qz-hasCourse-title")
@@ -1365,6 +1390,7 @@ _SHARED_FUNCTIONS = (
     _field,
     _parse_weeks,
     _parse_detail,
+    _match_section,
     parse_schedule,
     _section_sort_key,
     _resolve_debug_html_path,

@@ -820,6 +820,449 @@ class HutScheduleRegressionTests(unittest.TestCase):
 
         self.assertEqual(serialized["playwright"], serialized["selenium"])
 
+    def test_parse_parenthesized_weeks_and_fullwidth_periods(self):
+        cases = [
+            ("1-16(周)[1-2节]", "1-16", "1-2"),
+            ("1-16（周）[1-2节]", "1-16", "1-2"),
+            ("1-8,10-16(周)[1-2节]", "1-8,10-16", "1-2"),
+            ("1-15(单周),16(周)[1-2节]", "1-15(单),16", "1-2"),
+            ("1-16周［1-2节］", "1-16", "1-2"),
+            ("1-16周［1-4节］", "1-16", "1-4"),
+            ("1-16周［1，2，3节］", "1-16", "1,2,3"),
+        ]
+        for label, script_path in SCRIPTS:
+            mod = _load_crawler(script_path, f"paren_weeks_fullwidth_{label}")
+            for raw_time, expected_weeks, expected_jc in cases:
+                with self.subTest(crawler=label, raw=raw_time):
+                    self.assertEqual(mod._parse_weeks(raw_time), expected_weeks)
+                    detail = mod._parse_detail(f"老师：张教授 时间：{raw_time} 地点：崇德楼201")
+                    self.assertEqual(detail["周次"], expected_weeks)
+                    self.assertEqual(detail["节次"], expected_jc)
+            with self.subTest(crawler=label, raw="1-16()[1-2节]"):
+                self.assertEqual(mod._parse_weeks("1-16()[1-2节]"), "")
+
+    def test_parenthesized_weeks_and_fullwidth_periods_export_parity(self):
+        html = """<!DOCTYPE html>
+<html><body>
+<select id="xnxq01id">
+  <option value="2025-2026-2" selected="selected">2025-2026-2</option>
+</select>
+<table class="qz-weeklyTable">
+  <tr>
+    <td>第一大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">高等数学A</div>
+          <p class="qz-hasCourse-detaillists">老师：张教授 时间：1-16(周)[1-2节] 地点：崇德楼201</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">线性代数</div>
+          <p class="qz-hasCourse-detaillists">老师：李教授 时间：1-16（周）[1-2节] 地点：崇德楼202</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">工程制图实验</div>
+          <p class="qz-hasCourse-detaillists">老师：王老师 时间：1-16周［1-4节］ 地点：实验楼101</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">数据结构</div>
+          <p class="qz-hasCourse-detaillists">老师：赵教授 时间：1-8,10-16(周)[1-2节] 地点：信息楼301</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学物理实验</div>
+          <p class="qz-hasCourse-detaillists">老师：孙老师 时间：1-15(单周),16(周)[1-2节] 地点：实验楼302</p>
+        </li>
+      </ul>
+    </td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学英语</div>
+          <p class="qz-hasCourse-detaillists">老师：周老师 时间：1-16周［1-2节］ 地点：明德楼201</p>
+        </li>
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">金工实习</div>
+          <p class="qz-hasCourse-detaillists">老师：吴老师 时间：1-16周［1，2，3节］ 地点：工程中心102</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td>
+  </tr>
+</table>
+</body></html>"""
+
+        expected = [
+            ("线性代数", 1, "1-16", "1-2"),
+            ("高等数学A", 1, "1-16", "1-2"),
+            ("工程制图实验", 1, "1-16", "1-4"),
+            ("大学物理实验", 2, "1-15(单),16", "1-2"),
+            ("数据结构", 2, "1-8,10-16", "1-2"),
+            ("大学英语", 3, "1-16", "1-2"),
+            ("金工实习", 3, "1-16", "1,2,3"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            outputs = {}
+            for idx, (label, script_path) in enumerate(SCRIPTS):
+                with self.subTest(crawler=label):
+                    mod = _load_crawler(script_path, f"paren_fullwidth_export_{idx}")
+                    sub = tmp_path / label
+                    sub.mkdir()
+                    _setup_cached_session(mod, sub)
+                    out_file = sub / "schedule.json"
+                    transport = MockTransport(overrides={"/xskb/xskb_list.do": html})
+
+                    _run_main(
+                        mod,
+                        ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)],
+                        sub,
+                        transport,
+                    )
+
+                    outputs[label] = out_file.read_bytes()
+                    payload = json.loads(outputs[label].decode("utf-8"))
+                    actual = [
+                        (c["课程名"], c["星期序号"], c["周次"], c["节次"])
+                        for c in payload["课程"]
+                    ]
+                    self.assertEqual(actual, expected)
+
+            self.assertEqual(outputs["playwright"], outputs["selenium"])
+
+    def test_parse_schedule_ignores_header_and_non_first_col_section_text(self):
+        html_with_header = """<!DOCTYPE html>
+<html><body>
+<select id="xnxq01id">
+  <option value="2025-2026-2" selected="selected">2025-2026-2</option>
+</select>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr><td colspan="8">上午课程大节安排</td></tr>
+  <tr>
+    <td>说明</td>
+    <td>第一大节为早八课程，请准时到课</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第一大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">高等数学A</div>
+          <p class="qz-hasCourse-detaillists">老师：张教授 时间：1-16周[1-2节] 地点：崇德楼201</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr><td>第二大节</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td>第三大节</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr><td>第四大节</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr>
+    <td>第五大节</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">科技论文写作</div>
+          <p class="qz-hasCourse-detaillists">老师：冯教授 时间：1-15单周 地点：公共楼501</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+  <tr><td>备注</td><td>第五大节停课调至下周</td></tr>
+</table>
+</body></html>"""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            outputs = {}
+            for idx, (label, script_path) in enumerate(SCRIPTS):
+                with self.subTest(crawler=label):
+                    mod = _load_crawler(script_path, f"header_section_fix_{idx}")
+                    sub = tmp_path / label
+                    sub.mkdir()
+                    _setup_cached_session(mod, sub)
+                    out_file = sub / "schedule.json"
+                    transport = MockTransport(overrides={"/xskb/xskb_list.do": html_with_header})
+
+                    _run_main(
+                        mod,
+                        ["--mode", "schedule", "--term", "2025-2026-2", "--out", str(out_file)],
+                        sub,
+                        transport,
+                    )
+
+                    outputs[label] = out_file.read_bytes()
+                    payload = json.loads(outputs[label].decode("utf-8"))
+                    courses = payload["课程"]
+                    self.assertEqual(len(courses), 2)
+
+                    first = courses[0]
+                    self.assertEqual(first["课程名"], "高等数学A")
+                    self.assertEqual(first["星期"], "星期一")
+                    self.assertEqual(first["大节"], "第一大节")
+                    self.assertEqual(first["节次"], "1-2")
+                    self.assertEqual(first["上课时间"], "08:00~09:40")
+
+                    last = courses[1]
+                    self.assertEqual(last["课程名"], "科技论文写作")
+                    self.assertEqual(last["星期"], "星期日")
+                    self.assertEqual(last["大节"], "第五大节")
+                    self.assertEqual(last["节次"], "9-10")
+                    self.assertEqual(last["上课时间"], "19:00~20:40")
+                    self.assertEqual(last["周次"], "1-15(单)")
+
+                    self.assertEqual(payload["备注"], ["第五大节停课调至下周"])
+
+            self.assertEqual(outputs["playwright"], outputs["selenium"])
+
+    def test_parse_schedule_matches_section_by_label_and_falls_back_by_index(self):
+        skipped_sections_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr>
+    <td>第一大节<br>(01,02小节)</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">线性代数</div>
+          <p class="qz-hasCourse-detaillists">老师：王教授 时间：1-16周 地点：崇德楼101</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第五大节<br>(09,10小节)</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">创新创业导论</div>
+          <p class="qz-hasCourse-detaillists">老师：赵老师 时间：1-8周 地点：明德楼501</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+</table>
+</body></html>"""
+
+        fallback_index_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr><td>提示</td><td>大节时间以教务处通知为准</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+  <tr>
+    <td>上午大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学英语</div>
+          <p class="qz-hasCourse-detaillists">老师：陈老师 时间：1-16周 地点：外语楼201</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>下午大节</td>
+    <td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">程序设计</div>
+          <p class="qz-hasCourse-detaillists">老师：刘老师 时间：1-16周 地点：信息楼302</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+  </tr>
+</table>
+</body></html>"""
+
+        skipped_outputs = {}
+        fallback_outputs = {}
+        for label, script_path in SCRIPTS:
+            with self.subTest(crawler=label):
+                mod = _load_crawler(script_path, f"section_match_fallback_{label}")
+
+                courses_skipped, _ = mod.parse_schedule(skipped_sections_html)
+                self.assertEqual(
+                    [(c["课程名"], c["大节"], c["节次"], c["上课时间"]) for c in courses_skipped],
+                    [
+                        ("线性代数", "第一大节", "1-2", "08:00~09:40"),
+                        ("创新创业导论", "第五大节", "9-10", "19:00~20:40"),
+                    ],
+                )
+                skipped_outputs[label] = json.dumps(courses_skipped, ensure_ascii=False, indent=2).encode("utf-8")
+
+                courses_fallback, _ = mod.parse_schedule(fallback_index_html)
+                self.assertEqual(
+                    [(c["课程名"], c["大节"], c["节次"], c["上课时间"]) for c in courses_fallback],
+                    [
+                        ("大学英语", "第一大节", "1-2", "08:00~09:40"),
+                        ("程序设计", "第二大节", "3-4", "10:00~11:40"),
+                    ],
+                )
+                fallback_outputs[label] = json.dumps(courses_fallback, ensure_ascii=False, indent=2).encode("utf-8")
+
+        self.assertEqual(skipped_outputs["playwright"], skipped_outputs["selenium"])
+        self.assertEqual(fallback_outputs["playwright"], fallback_outputs["selenium"])
+
+    def test_parse_schedule_maps_numeric_and_mixed_section_labels_with_skipped_rows(self):
+        numeric_skipped_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr>
+    <td>第1大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">大学物理</div>
+          <p class="qz-hasCourse-detaillists">老师：周教授 时间：1-16周 地点：理学楼102</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第5大节</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">工程伦理</div>
+          <p class="qz-hasCourse-detaillists">老师：吴老师 时间：1-8周 地点：明德楼502</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+</table>
+</body></html>"""
+
+        mixed_skipped_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr>
+    <td>第一大节<br>(01,02小节)</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">离散数学</div>
+          <p class="qz-hasCourse-detaillists">老师：孙教授 时间：1-16周 地点：崇德楼203</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第5大节</td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">学术规范</div>
+          <p class="qz-hasCourse-detaillists">老师：郑老师 时间：2-10周(双) 地点：明德楼503</p>
+        </li>
+      </ul>
+    </td>
+  </tr>
+</table>
+</body></html>"""
+
+        out_of_range_html = """<!DOCTYPE html>
+<html><body>
+<table class="qz-weeklyTable">
+  <tr>
+    <th>大节</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th><th>星期六</th><th>星期日</th>
+  </tr>
+  <tr>
+    <td>第6大节</td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">夜间实验</div>
+          <p class="qz-hasCourse-detaillists">老师：钱老师 时间：1-4周 地点：实验楼601</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td><td></td>
+  </tr>
+  <tr>
+    <td>第六大节</td>
+    <td></td>
+    <td>
+      <ul class="courselists">
+        <li class="courselists-item">
+          <div class="qz-hasCourse-title">晚间研讨</div>
+          <p class="qz-hasCourse-detaillists">老师：冯老师 时间：5-8周 地点：实验楼602</p>
+        </li>
+      </ul>
+    </td>
+    <td></td><td></td><td></td><td></td><td></td>
+  </tr>
+</table>
+</body></html>"""
+
+        cases = [
+            (
+                "numeric_skipped",
+                numeric_skipped_html,
+                [
+                    ("大学物理", "第一大节", "1-2", "08:00~09:40"),
+                    ("工程伦理", "第五大节", "9-10", "19:00~20:40"),
+                ],
+            ),
+            (
+                "mixed_skipped",
+                mixed_skipped_html,
+                [
+                    ("离散数学", "第一大节", "1-2", "08:00~09:40"),
+                    ("学术规范", "第五大节", "9-10", "19:00~20:40"),
+                ],
+            ),
+            (
+                "out_of_range",
+                out_of_range_html,
+                [
+                    ("夜间实验", "", "", ""),
+                    ("晚间研讨", "", "", ""),
+                ],
+            ),
+        ]
+
+        for case_name, html, expected in cases:
+            outputs = {}
+            for label, script_path in SCRIPTS:
+                with self.subTest(case=case_name, crawler=label):
+                    mod = _load_crawler(script_path, f"section_{case_name}_{label}")
+                    courses, _ = mod.parse_schedule(html)
+                    self.assertEqual(
+                        [(c["课程名"], c["大节"], c["节次"], c["上课时间"]) for c in courses],
+                        expected,
+                    )
+                    outputs[label] = json.dumps(courses, ensure_ascii=False, indent=2).encode("utf-8")
+            self.assertEqual(outputs["playwright"], outputs["selenium"])
+
 
 class _PagedFakeSession:
     """Offline session double for testing _fetch_all_pages across page scenarios."""
